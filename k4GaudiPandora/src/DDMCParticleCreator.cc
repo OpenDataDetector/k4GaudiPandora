@@ -33,6 +33,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -161,7 +162,10 @@ pandora::StatusCode DDMCParticleCreator::CreateCaloHitToMCParticleRelationships(
     const CaloHitSimCaloHitLinkCollectionVector& caloRelCollections,
     const std::map<std::string, std::vector<edm4hep::CalorimeterHit>>& eCalHitsMap, const HitVector& hCalHits,
     const HitVector& muonHits, const HitVector& lCalHits, const HitVector& lhCalHits) const {
-  using MCParticleToEnergyWeightMap = std::map<const edm4hep::MCParticle*, float>;
+  // Keyed by the MCParticle handle (podio orders handles by object). Keying by `&ipa` took the
+  // address of a per-iteration temporary, so different particles shared a key and the stored
+  // pointer dangled.
+  using MCParticleToEnergyWeightMap = std::map<edm4hep::MCParticle, float>;
   MCParticleToEnergyWeightMap mcParticleToEnergyWeightMap;
   std::vector<const edm4hep::CalorimeterHit*> calorimeterHitVector;
 
@@ -188,35 +192,35 @@ pandora::StatusCode DDMCParticleCreator::CreateCaloHitToMCParticleRelationships(
   // single dominant cost — >1.5 h/event, killing the reco before Pandora even ran. Instead build an
   // O(1) set of the selected hit keys once, then iterate each link collection ONCE and test membership.
   // (The CaloHit<->SimCaloHit digi link is 1:1 per hit, so iterating links covers every selected hit.)
-  std::unordered_set<uint64_t> validHitKeys;
-  validHitKeys.reserve(calorimeterHitVector.size() * 2);
+  // Hits are identified by object (std::hash<CalorimeterHit> hashes the underlying object), and the
+  // Pandora parent address is the address of the hit handle in the shared input vectors, exactly as
+  // DDCaloHitCreator sets it. collectionID/index keys are not unique for the in-job digi collections.
+  std::unordered_map<edm4hep::CalorimeterHit, const void*> hitParentAddress;
+  hitParentAddress.reserve(calorimeterHitVector.size() * 2);
   for (const auto* caloHit : calorimeterHitVector) {
-    validHitKeys.insert((static_cast<uint64_t>(caloHit->getObjectID().collectionID) << 32) |
-                        static_cast<uint32_t>(caloHit->getObjectID().index));
+    hitParentAddress.emplace(*caloHit, static_cast<const void*>(caloHit));
   }
 
   for (const auto& hitRelCollection : caloRelCollections) {
     for (const auto&& caloHitLink : *hitRelCollection) {
       try {
         const auto& linkedCaloHit = caloHitLink.get<edm4hep::CalorimeterHit>();
-        const uint64_t key = (static_cast<uint64_t>(linkedCaloHit.getObjectID().collectionID) << 32) |
-                             static_cast<uint32_t>(linkedCaloHit.getObjectID().index);
-        if (validHitKeys.find(key) == validHitKeys.end())
+        const auto found = hitParentAddress.find(linkedCaloHit);
+        if (found == hitParentAddress.end())
           continue;
 
         mcParticleToEnergyWeightMap.clear();
         const auto& simHit = caloHitLink.get<edm4hep::SimCalorimeterHit>();
         for (const auto& conb : simHit.getContributions()) {
-          const auto& ipa = conb.getParticle();
-          mcParticleToEnergyWeightMap[&ipa] += conb.getEnergy();
+          mcParticleToEnergyWeightMap[conb.getParticle()] += conb.getEnergy();
         }
 
         for (const auto& mcPToE : mcParticleToEnergyWeightMap) {
           PANDORA_THROW_RESULT_IF(
               pandora::STATUS_CODE_SUCCESS, !=,
               PandoraApi::SetCaloHitToMCParticleRelationship(
-                  m_pandora, reinterpret_cast<const void*>(key),
-                  getObjectAddress(mcPToE.first->getObjectID()), mcPToE.second))
+                  m_pandora, found->second,
+                  getObjectAddress(mcPToE.first.getObjectID()), mcPToE.second))
         }
       } catch (const std::exception& exception) {
         m_algorithm.debug() << "Failed to extract calo hit to mc particle relationships collection: "

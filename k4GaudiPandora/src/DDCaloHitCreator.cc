@@ -42,16 +42,6 @@
 // dd4hep::rec::LayeredCalorimeterData * getExtension(std::string detectorName);
 dd4hep::rec::LayeredCalorimeterData* getExtension(unsigned int includeFlag, unsigned int excludeFlag = 0);
 
-namespace {
-uint64_t getObjectKey(const podio::ObjectID& objectID) {
-  return (static_cast<uint64_t>(objectID.collectionID) << 32) | static_cast<uint32_t>(objectID.index);
-}
-
-const void* getObjectAddress(const podio::ObjectID& objectID) {
-  return reinterpret_cast<const void*>(getObjectKey(objectID));
-}
-} // namespace
-
 // double getCoilOuterR();
 
 /// FIXME: HANDLE PROBLEM WHEN EXTENSION IS MISSING
@@ -462,13 +452,18 @@ void DDCaloHitCreator::getCommonCaloHitProperties(const edm4hep::CalorimeterHit&
                                                   PandoraApi::CaloHit::Parameters& caloHitParameters) const {
   const auto position = hit.getPosition();
   const pandora::CartesianVector positionVector(position.x, position.y, position.z);
-  const auto hitKey = getObjectKey(hit.getObjectID());
+  // Parent address = the address of this hit handle inside the event-local input vectors that
+  // DDPandoraPFANewAlgorithm builds and passes (by const reference) to both this creator and
+  // DDMCParticleCreator; they live until the PFOs are exported. A collectionID/index key is NOT
+  // unique here: the digi collections are produced in the same job and carry no collection ID
+  // yet, so the key reduced to the index and hits of different collections overwrote each other
+  // (cluster->hit links and positions pointed at the wrong cells; found in ColliderML v20).
+  const auto hitKey = reinterpret_cast<uint64_t>(&hit);
 
   caloHitParameters.m_cellGeometry = pandora::RECTANGULAR;
   caloHitParameters.m_positionVector = positionVector;
   caloHitParameters.m_expectedDirection = positionVector.GetUnitVector();
-  // Pandora uses stable collectionID/index keys for truth links; EDM export resolves them via m_caloHitLookup.
-  caloHitParameters.m_pParentAddress = getObjectAddress(hit.getObjectID());
+  caloHitParameters.m_pParentAddress = &hit;
   caloHitParameters.m_inputEnergy = hit.getEnergy();
   caloHitParameters.m_time = hit.getTime();
   m_caloHitLookup[hitKey] = &hit;
