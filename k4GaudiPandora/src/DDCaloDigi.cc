@@ -261,17 +261,25 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
   const double event_correl_miscalib_hcal = CLHEP::RandGauss::shoot(&randomEngine, 1.0, m_misCalibHcal_correl.value());
 
   const std::string colName = inputLocations(0)[0]; // take input collection name
-  debug() << "looking for collection: " << colName << std::endl;
-
-  if (colName.find("dummy") != std::string::npos) {
-    debug() << "Ignoring input collection name (looks like dummy name)" << colName << endmsg;
+  if (msgLevel(MSG::DEBUG)) {
+    debug() << "looking for collection: " << colName << std::endl;
+    if (colName.find("dummy") != std::string::npos) {
+      debug() << "Ignoring input collection name (looks like dummy name)" << colName << endmsg;
+    }
   }
 
   const CHT::Layout caloLayout = layoutFromString(colName);
 
-  const auto maybeParam = k4FWCore::getParameter<std::string>(colName + "__CellIDEncoding", this);
-  const auto initString = maybeParam.value();
-  dd4hep::DDSegmentation::BitFieldCoder bitFieldCoder(initString); // check if decoder contains "layer"
+  if (!m_bitFieldInit) {
+    const auto maybeParam = k4FWCore::getParameter<std::string>(colName + "__CellIDEncoding", this);
+    m_cachedBitFieldCoder = dd4hep::DDSegmentation::BitFieldCoder(maybeParam.value());
+    m_bfLayer = &m_cachedBitFieldCoder["layer"];
+    if (m_inputColIsECAL) {
+      m_bfStave = &m_cachedBitFieldCoder["stave"];
+      m_bfModule = &m_cachedBitFieldCoder["module"];
+    }
+    m_bitFieldInit = true;
+  }
 
   std::vector<edm4hep::MutableCalorimeterHit*> m_calHitsByStaveLayer[MAX_STAVES][MAX_LAYERS];
   std::vector<int> m_calHitsByStaveLayerModule[MAX_STAVES][MAX_LAYERS];
@@ -287,9 +295,9 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
       }
 
       // apply threshold cut
-      const auto layer = bitFieldCoder.get(cellID, "layer");
-      const auto stave = bitFieldCoder.get(cellID, "stave");
-      const auto module = bitFieldCoder.get(cellID, "module");
+      const auto layer = m_bfLayer->value(cellID);
+      const auto stave = m_bfStave->value(cellID);
+      const auto module = m_bfModule->value(cellID);
 
       // check that layer and assumed layer type are compatible
       checkConsistency(colName, layer);
@@ -350,6 +358,80 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
         float dt = r / 300. - 0.1;
         auto ecalSingleHit = hit.getContributions();
         const size_t n = ecalSingleHit.size();
+
+        if (m_ecalSimpleTimingCut) {
+          if (n > 0) {
+            float timei = ecalSingleHit[0].getTime();
+            float energyi = ecalSingleHit[0].getEnergy();
+            float energySum = 0;
+            const float deltat_ij = m_ecalCorrectTimesForPropagation ? dt : 0;
+            for (unsigned int j_t = 1; j_t < n; j_t++) {
+              float timej = ecalSingleHit[j_t].getTime();
+              float energyj = ecalSingleHit[j_t].getEnergy();
+              if (timej - deltat_ij > m_ecalTimeWindowMin && timej - deltat_ij < ecalTimeWindowMax) {
+                energySum += energyj;
+                if (timej < timei) {
+                  timei = timej;
+                }
+              }
+            }
+            energyi += energySum;
+
+            if (m_digitalEcal) {
+              calibr_coeff = ecalCalibCoeff(layer);
+              if (m_mapsEcalCorrection) {
+                if (caloLayout == CHT::barrel) {
+                  float correction = 1.1387 - 0.068 * cost - 0.191 * cost * cost;
+                  calibr_coeff /= correction;
+                } else {
+                  float correction = 0.592 + 0.590 * cost;
+                  calibr_coeff /= correction;
+                }
+              }
+            } else {
+              calibr_coeff = ecalCalibCoeff(layer);
+            }
+            if (caloLayout != CHT::barrel) {
+              calibr_coeff *= m_ecalEndcapCorrectionFactor;
+            }
+
+            fEcal[timei] += energyi * calibr_coeff;
+            fEcalC[timei - dt] += energyi * calibr_coeff;
+            fEcalC1[timei - dt] += energyi * calibr_coeff;
+            fEcalC2[timei - dt] += energyi * calibr_coeff;
+
+            energyi = ecalEnergyDigi(energyi, cellID, event_correl_miscalib_ecal, randomEngine);
+
+            if (energyi > m_thresholdEcal) {
+              if (m_smearHitsTime) {
+                timei += CLHEP::RandGauss::shoot(&randomEngine, 0., m_ecalTimeResolution);
+              }
+              if (m_ecalCorrectTimesForPropagation)
+                timei -= dt;
+
+              if (timei > m_ecalTimeWindowMin && timei < ecalTimeWindowMax) {
+                edm4hep::MutableCalorimeterHit calHit = col.create();
+                if (m_ecalGapCorrection != 0) {
+                  m_calHitsByStaveLayer[stave][layer].push_back(&calHit);
+                  m_calHitsByStaveLayerModule[stave][layer].push_back(module);
+                }
+                calHit.setCellID(cellID);
+                if (m_digitalEcal) {
+                  calHit.setEnergy(calibr_coeff);
+                } else {
+                  calHit.setEnergy(calibr_coeff * energyi);
+                }
+                calHit.setTime(timei);
+                calHit.setPosition(hit.getPosition());
+                calHit.setType(CHT(CHT::em, CHT::ecal, caloLayout, layer));
+
+                auto ecaloRel = Relcol.create();
+                ecaloRel.setFrom(calHit);
+                ecaloRel.setTo(hit);
+              }
+            }
+          }
+        } else {
         std::vector<bool> used(n, false);
 
         for (unsigned int i_t = 0; i_t < n; i_t++) {      // loop over all subhits
@@ -474,6 +556,7 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
             }
           }
         }
+        }
       } else { // if timing cut is not used
         edm4hep::MutableCalorimeterHit calHit = col.create();
         if (m_ecalGapCorrection != 0) {
@@ -541,7 +624,7 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
       if (energy > m_thresholdHcal[0] / 2) {
         const auto cellID = hit.getCellID();
         float calibr_coeff = 1.0;
-        const auto layer = bitFieldCoder.get(cellID, "layer");
+        const auto layer = m_bfLayer->value(cellID);
 
         // NOTE : for a digital HCAL this does not allow for varying layer thickness
         // with depth - would need a simple mod to make response proportional to layer thickness
@@ -572,7 +655,54 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
                                                             // originated at the very center of the detector.
           const float dt = r / 300 - 0.1;                   // magic numbers! ~
           const auto hcalSingleHit = hit.getContributions();
+          const size_t nHcalSub = hcalSingleHit.size();
 
+          if (m_hcalSimpleTimingCut) {
+            if (nHcalSub > 0) {
+              float timei = hcalSingleHit[0].getTime();
+              float energyi = hcalSingleHit[0].getEnergy();
+              float energySum = 0;
+              const float deltat_ij = m_hcalCorrectTimesForPropagation ? dt : 0;
+              const float tMin = m_hcalTimeWindowMin.value();
+              for (unsigned int j_t = 1; j_t < nHcalSub; j_t++) {
+                float timej = hcalSingleHit[j_t].getTime();
+                float energyj = hcalSingleHit[j_t].getEnergy();
+                if (timej - deltat_ij > tMin && timej - deltat_ij < hcalTimeWindowMax) {
+                  energySum += energyj;
+                  if (timej < timei) {
+                    timei = timej;
+                  }
+                }
+              }
+              energyi += energySum;
+
+              energyi = hcalEnergyDigi(energyi, cellID, event_correl_miscalib_hcal, randomEngine);
+
+              if (energyi > m_thresholdHcal[0]) {
+                if (m_smearHitsTime) {
+                  timei += CLHEP::RandGauss::shoot(&randomEngine, 0., m_hcalTimeResolution);
+                }
+                if (m_hcalCorrectTimesForPropagation)
+                  timei -= dt;
+
+                if (timei > m_hcalTimeWindowMin && timei < hcalTimeWindowMax) {
+                  edm4hep::MutableCalorimeterHit calHit = col.create();
+                  calHit.setCellID(cellID);
+                  if (m_digitalHcal) {
+                    calHit.setEnergy(calibr_coeff);
+                  } else {
+                    calHit.setEnergy(calibr_coeff * energyi);
+                  }
+                  calHit.setTime(timei);
+                  calHit.setPosition(hit.getPosition());
+                  calHit.setType(CHT(CHT::had, CHT::hcal, caloLayout, layer));
+                  auto hcaloRel = Relcol.create();
+                  hcaloRel.setFrom(calHit);
+                  hcaloRel.setTo(hit);
+                }
+              }
+            }
+          } else {
           std::vector<bool> used(hcalSingleHit.size(), false);
 
           for (unsigned int i_t = 0; i_t < hcalSingleHit.size(); i_t++) { // loop over all subhits
@@ -686,6 +816,7 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
               }
             }
           } // end loop over all subhits
+          }
         } else { // if timing cuo is not used
           edm4hep::MutableCalorimeterHit calHit = col.create();
           calHit.setCellID(cellID);
@@ -726,136 +857,170 @@ void DDCaloDigi::fillECALGaps(
   // Look for gaps based on expected separation of adjacent hits
   // loop over staves and layers
 
+  std::vector<unsigned int> order;
+  std::vector<std::pair<unsigned int, unsigned int>> candPairs;
+
   for (int is = 0; is < MAX_STAVES; ++is) {
     for (int il = 0; il < MAX_LAYERS; ++il) {
-      if (m_calHitsByStaveLayer[is][il].size() > 1) {
-        // compare all pairs of hits just once (j>i)
-
-        for (unsigned int i = 0; i < m_calHitsByStaveLayer[is][il].size() - 1; ++i) {
+      const size_t nHits = m_calHitsByStaveLayer[is][il].size();
+      if (nHits > 1) {
+        auto evalPair = [&](unsigned int i, unsigned int j) {
           edm4hep::MutableCalorimeterHit* hiti = m_calHitsByStaveLayer[is][il][i];
           const int modulei = m_calHitsByStaveLayerModule[is][il][i];
           const float xi = hiti->getPosition()[0];
           const float yi = hiti->getPosition()[1];
           const float zi = hiti->getPosition()[2];
 
-          for (unsigned int j = i + 1; j < m_calHitsByStaveLayer[is][il].size(); ++j) {
-            edm4hep::MutableCalorimeterHit* hitj = m_calHitsByStaveLayer[is][il][j];
-            const int modulej = m_calHitsByStaveLayerModule[is][il][j];
-            const float xj = hitj->getPosition()[0];
-            const float yj = hitj->getPosition()[1];
-            const float zj = hitj->getPosition()[2];
-            const float dz = std::abs(zi - zj);
-            // *** BARREL CORRECTION ***
-            if (std::abs(zi) < m_zOfEcalEndcap && std::abs(zj) < m_zOfEcalEndcap) {
-              // account for stave directions using normals
-              // calculate difference in hit postions in z and along stave
-              float dx = xi - xj;
-              float dy = yi - yj;
-              // float dt = std::abs(dx*_barrelStaveDir[is][0] + dy*_barrelStaveDir[is][1]);
-              float dt = std::sqrt(dx * dx + dy * dy); // more generic
-              // flags for evidence for gaps
-              bool zgap = false;  // in z direction
-              bool tgap = false;  // along stave
-              bool ztgap = false; // in both z and along stave
-              bool mgap = false;  // gaps between ECAL modules
+          edm4hep::MutableCalorimeterHit* hitj = m_calHitsByStaveLayer[is][il][j];
+          const int modulej = m_calHitsByStaveLayerModule[is][il][j];
+          const float xj = hitj->getPosition()[0];
+          const float yj = hitj->getPosition()[1];
+          const float zj = hitj->getPosition()[2];
+          const float dz = std::abs(zi - zj);
+          // *** BARREL CORRECTION ***
+          if (std::abs(zi) < m_zOfEcalEndcap && std::abs(zj) < m_zOfEcalEndcap) {
+            float dx = xi - xj;
+            float dy = yi - yj;
+            float dt = std::sqrt(dx * dx + dy * dy);
+            bool zgap = false;
+            bool tgap = false;
+            bool ztgap = false;
+            bool mgap = false;
 
-              // criteria gaps in the z and t direction
-              float zminm = 1.0 * m_barrelPixelSizeZ[il] - slop;
-              float zmin = 1.0 * m_barrelPixelSizeZ[il] + slop;
-              float zmax = 2.0 * m_barrelPixelSizeZ[il] - slop;
-              float tminm = 1.0 * m_barrelPixelSizeT[il] - slop;
-              float tmin = 1.0 * m_barrelPixelSizeT[il] + slop;
-              float tmax = 2.0 * m_barrelPixelSizeT[il] - slop;
+            float zminm = 1.0 * m_barrelPixelSizeZ[il] - slop;
+            float zmin = 1.0 * m_barrelPixelSizeZ[il] + slop;
+            float zmax = 2.0 * m_barrelPixelSizeZ[il] - slop;
+            float tminm = 1.0 * m_barrelPixelSizeT[il] - slop;
+            float tmin = 1.0 * m_barrelPixelSizeT[il] + slop;
+            float tmax = 2.0 * m_barrelPixelSizeT[il] - slop;
 
-              // criteria for gaps
-              // WOULD BE BETTER TO USE GEAR TO CHECK GAPS ARE OF EXPECTED SIZE
-              if (dz > zmin && dz < zmax && dt < tminm)
-                zgap = true;
-              if (dz < zminm && dt > tmin && dt < tmax)
-                tgap = true;
-              if (dz > zmin && dz < zmax && dt > tmin && dt < tmax)
-                ztgap = true;
+            if (dz > zmin && dz < zmax && dt < tminm)
+              zgap = true;
+            if (dz < zminm && dt > tmin && dt < tmax)
+              tgap = true;
+            if (dz > zmin && dz < zmax && dt > tmin && dt < tmax)
+              ztgap = true;
 
-              if (modulei != modulej) {
-                if (dz > zmin && dz < 3.0 * m_barrelPixelSizeZ[il] - slop && dt < tmin)
-                  mgap = true;
+            if (modulei != modulej) {
+              if (dz > zmin && dz < 3.0 * m_barrelPixelSizeZ[il] - slop && dt < tmin)
+                mgap = true;
+            }
+
+            if (zgap || tgap || ztgap || mgap) {
+              float ecor = 1.;
+              float f = m_ecalGapCorrectionFactor;
+              if (mgap)
+                f = m_ecalModuleGapCorrectionFactor;
+              if (zgap || mgap)
+                ecor = 1. + f * (dz - m_barrelPixelSizeZ[il]) / 2. / m_barrelPixelSizeZ[il];
+              if (tgap)
+                ecor = 1. + f * (dt - m_barrelPixelSizeT[il]) / 2. / m_barrelPixelSizeT[il];
+              if (ztgap)
+                ecor = 1. + f * (dt - m_barrelPixelSizeT[il]) * (dz - m_barrelPixelSizeZ[il]) / 4. /
+                                m_barrelPixelSizeT[il] / m_barrelPixelSizeZ[il];
+              float ei = hiti->getEnergy() * ecor;
+              float ej = hitj->getEnergy() * ecor;
+              hiti->setEnergy(ei);
+              hitj->setEnergy(ej);
+            }
+
+            // *** ENDCAP CORRECTION ***
+          } else if (std::abs(zi) > m_zOfEcalEndcap && std::abs(zj) > m_zOfEcalEndcap && dz < 100) {
+            float dx = std::abs(xi - xj);
+            float dy = std::abs(yi - yj);
+            bool xgap = false;
+            bool ygap = false;
+            bool xygap = false;
+
+            float pixsizex, pixsizey;
+            if (is % 2 == 1) {
+              pixsizex = m_endcapPixelSizeY[il];
+              pixsizey = m_endcapPixelSizeX[il];
+            } else {
+              pixsizex = m_endcapPixelSizeX[il];
+              pixsizey = m_endcapPixelSizeY[il];
+            }
+
+            float xmin = 1.0 * pixsizex + slop;
+            float xminm = 1.0 * pixsizex - slop;
+            float xmax = 2.0 * pixsizex - slop;
+            float ymin = 1.0 * pixsizey + slop;
+            float yminm = 1.0 * pixsizey - slop;
+            float ymax = 2.0 * pixsizey - slop;
+            if (dx > xmin && dx < xmax && dy < yminm)
+              xgap = true;
+            if (dx < xminm && dy > ymin && dy < ymax)
+              ygap = true;
+            if (dx > xmin && dx < xmax && dy > ymin && dy < ymax)
+              xygap = true;
+
+            if (xgap || ygap || xygap) {
+              float ecor = 1.;
+              float f = m_ecalGapCorrectionFactor;
+              if (xgap)
+                ecor = 1. + f * (dx - pixsizex) / 2. / pixsizex;
+              if (ygap)
+                ecor = 1. + f * (dy - pixsizey) / 2. / pixsizey;
+              if (xygap)
+                ecor = 1. + f * (dx - pixsizex) * (dy - pixsizey) / 4. / pixsizex / pixsizey;
+
+              hiti->setEnergy(hiti->getEnergy() * ecor);
+              hitj->setEnergy(hitj->getEnergy() * ecor);
+            }
+          }
+        };
+
+        if (nHits <= 32) {
+          for (unsigned int i = 0; i < nHits - 1; ++i) {
+            for (unsigned int j = i + 1; j < nHits; ++j) {
+              evalPair(i, j);
+            }
+          }
+        } else {
+          const float pixsizex = (is % 2 == 1) ? m_endcapPixelSizeY[il] : m_endcapPixelSizeX[il];
+          const float pixsizey = (is % 2 == 1) ? m_endcapPixelSizeX[il] : m_endcapPixelSizeY[il];
+          const float tmax = 2.0f * m_barrelPixelSizeT[il] - slop;
+          const float xmax = 2.0f * pixsizex - slop;
+          const float ymax = 2.0f * pixsizey - slop;
+          const float maxDx = std::max(tmax, xmax) + 1.0e-2f;
+          const float maxDy = std::max(tmax, ymax) + 1.0e-2f;
+          const float maxBarrelDz = std::max(2.0f * m_barrelPixelSizeZ[il], 3.0f * m_barrelPixelSizeZ[il]) - slop + 1.0e-2f;
+          const float maxDz = std::max(maxBarrelDz, 100.0f);
+
+          auto& layerHits = m_calHitsByStaveLayer[is][il];
+          order.resize(nHits);
+          for (unsigned int k = 0; k < nHits; ++k) {
+            order[k] = k;
+          }
+          std::sort(order.begin(), order.end(), [&](unsigned int a, unsigned int b) {
+            const float xa = layerHits[a]->getPosition()[0];
+            const float xb = layerHits[b]->getPosition()[0];
+            return (xa < xb) || (xa == xb && a < b);
+          });
+
+          candPairs.clear();
+          for (size_t a = 0; a < nHits; ++a) {
+            const unsigned int u = order[a];
+            const auto posU = layerHits[u]->getPosition();
+            const float xu = posU[0], yu = posU[1], zu = posU[2];
+            for (size_t b = a + 1; b < nHits; ++b) {
+              const unsigned int v = order[b];
+              const auto posV = layerHits[v]->getPosition();
+              if (posV[0] - xu > maxDx) {
+                break;
               }
-
-              // found a gap now apply a correction based on area of gap/area of pixel
-              if (zgap || tgap || ztgap || mgap) {
-                float ecor = 1.;
-                float f = m_ecalGapCorrectionFactor; // fudge
-                if (mgap)
-                  f = m_ecalModuleGapCorrectionFactor;
-                if (zgap || mgap)
-                  ecor = 1. + f * (dz - m_barrelPixelSizeZ[il]) / 2. / m_barrelPixelSizeZ[il];
-                if (tgap)
-                  ecor = 1. + f * (dt - m_barrelPixelSizeT[il]) / 2. / m_barrelPixelSizeT[il];
-                if (ztgap)
-                  ecor = 1. + f * (dt - m_barrelPixelSizeT[il]) * (dz - m_barrelPixelSizeZ[il]) / 4. /
-                                  m_barrelPixelSizeT[il] / m_barrelPixelSizeZ[il];
-                float ei = hiti->getEnergy() * ecor;
-                float ej = hitj->getEnergy() * ecor;
-                hiti->setEnergy(ei);
-                hitj->setEnergy(ej);
-              }
-
-              // *** ENDCAP CORRECTION ***
-            } else if (std::abs(zi) > m_zOfEcalEndcap && std::abs(zj) > m_zOfEcalEndcap && dz < 100) {
-              float dx = std::abs(xi - xj);
-              float dy = std::abs(yi - yj);
-              bool xgap = false;
-              bool ygap = false;
-              bool xygap = false;
-              // criteria gaps in the z and t direction
-
-              // x and y need to be swapped in different staves of endcap.
-              float pixsizex, pixsizey;
-              if (is % 2 == 1) {
-                pixsizex = m_endcapPixelSizeY[il];
-                pixsizey = m_endcapPixelSizeX[il];
-              } else {
-                pixsizex = m_endcapPixelSizeX[il];
-                pixsizey = m_endcapPixelSizeY[il];
-              }
-
-              float xmin = 1.0 * pixsizex + slop;
-              float xminm = 1.0 * pixsizex - slop;
-              float xmax = 2.0 * pixsizex - slop;
-              float ymin = 1.0 * pixsizey + slop;
-              float yminm = 1.0 * pixsizey - slop;
-              float ymax = 2.0 * pixsizey - slop;
-              // look for gaps
-              if (dx > xmin && dx < xmax && dy < yminm)
-                xgap = true;
-              if (dx < xminm && dy > ymin && dy < ymax)
-                ygap = true;
-              if (dx > xmin && dx < xmax && dy > ymin && dy < ymax)
-                xygap = true;
-
-              if (xgap || ygap || xygap) {
-                // std::cout <<"NewLDCCaloDigi found endcap gap, adjusting energy! " << xgap << " " << ygap << " " <<
-                // xygap << " , " << il << std::endl; std::cout << "stave " << is <<  " layer " << il << std::endl;
-                // std::cout << "  dx, dy " << dx<< " " << dy << " , sizes = " << pixsizex << " " << pixsizey <<
-                // std::endl; std::cout << " xmin... " << xmin << " " << xminm << " " << xmax << " ymin... " << ymin <<
-                // " " << yminm << " " << ymax << std::endl;
-
-                // found a gap make correction
-                float ecor = 1.;
-                float f = m_ecalGapCorrectionFactor; // fudge
-                if (xgap)
-                  ecor = 1. + f * (dx - pixsizex) / 2. / pixsizex;
-                if (ygap)
-                  ecor = 1. + f * (dy - pixsizey) / 2. / pixsizey;
-                if (xygap)
-                  ecor = 1. + f * (dx - pixsizex) * (dy - pixsizey) / 4. / pixsizex / pixsizey;
-
-                // std::cout << "correction factor = " << ecor << std::endl;
-
-                hiti->setEnergy(hiti->getEnergy() * ecor);
-                hitj->setEnergy(hitj->getEnergy() * ecor);
+              if (std::abs(posV[1] - yu) <= maxDy && std::abs(posV[2] - zu) <= maxDz) {
+                if (u < v) {
+                  candPairs.emplace_back(u, v);
+                } else {
+                  candPairs.emplace_back(v, u);
+                }
               }
             }
+          }
+          std::sort(candPairs.begin(), candPairs.end());
+          for (const auto& pr : candPairs) {
+            evalPair(pr.first, pr.second);
           }
         }
       }

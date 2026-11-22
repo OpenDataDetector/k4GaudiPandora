@@ -436,6 +436,12 @@ private:
 
   std::vector<std::pair<int, int>> m_layerTypes;
 
+  mutable bool m_bitFieldInit{false};
+  mutable dd4hep::DDSegmentation::BitFieldCoder m_cachedBitFieldCoder{};
+  mutable const dd4hep::DDSegmentation::BitFieldElement* m_bfLayer{nullptr};
+  mutable const dd4hep::DDSegmentation::BitFieldElement* m_bfStave{nullptr};
+  mutable const dd4hep::DDSegmentation::BitFieldElement* m_bfModule{nullptr};
+
   enum { SQUARE, STRIP_ALIGN_ALONG_SLAB, STRIP_ALIGN_ACROSS_SLAB, SIECAL = 0, SCECAL };
 };
 
