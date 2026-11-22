@@ -857,21 +857,47 @@ void DDCaloDigi::fillECALGaps(
   // Look for gaps based on expected separation of adjacent hits
   // loop over staves and layers
 
-  std::vector<unsigned int> order;
-  std::vector<std::pair<unsigned int, unsigned int>> candPairs;
-
   for (int is = 0; is < MAX_STAVES; ++is) {
     for (int il = 0; il < MAX_LAYERS; ++il) {
       const size_t nHits = m_calHitsByStaveLayer[is][il].size();
       if (nHits > 1) {
+        auto& layerHits = m_calHitsByStaveLayer[is][il];
+        const edm4hep::MutableCalorimeterHit* firstPtr = layerHits[0];
+        bool allSamePtr = (firstPtr != nullptr);
+        for (size_t k = 1; k < nHits; ++k) {
+          if (layerHits[k] != firstPtr) {
+            allSamePtr = false;
+            break;
+          }
+        }
+        if (allSamePtr) {
+          const auto p0 = firstPtr->getPosition();
+          const float absZ0 = std::abs(static_cast<float>(p0[2]));
+          bool canEverFire = false;
+          if (absZ0 < m_zOfEcalEndcap) {
+            const float zmin = 1.0f * m_barrelPixelSizeZ[il] + slop;
+            const float tmin = 1.0f * m_barrelPixelSizeT[il] + slop;
+            canEverFire = (0.0f > zmin) || (0.0f > tmin);
+          } else if (absZ0 > m_zOfEcalEndcap) {
+            const float pixsizex = (is % 2 == 1) ? m_endcapPixelSizeY[il] : m_endcapPixelSizeX[il];
+            const float pixsizey = (is % 2 == 1) ? m_endcapPixelSizeX[il] : m_endcapPixelSizeY[il];
+            const float xmin = 1.0f * pixsizex + slop;
+            const float ymin = 1.0f * pixsizey + slop;
+            canEverFire = (0.0f > xmin) || (0.0f > ymin);
+          }
+          if (!canEverFire) {
+            continue;
+          }
+        }
+
         auto evalPair = [&](unsigned int i, unsigned int j) {
-          edm4hep::MutableCalorimeterHit* hiti = m_calHitsByStaveLayer[is][il][i];
+          edm4hep::MutableCalorimeterHit* hiti = layerHits[i];
           const int modulei = m_calHitsByStaveLayerModule[is][il][i];
           const float xi = hiti->getPosition()[0];
           const float yi = hiti->getPosition()[1];
           const float zi = hiti->getPosition()[2];
 
-          edm4hep::MutableCalorimeterHit* hitj = m_calHitsByStaveLayer[is][il][j];
+          edm4hep::MutableCalorimeterHit* hitj = layerHits[j];
           const int modulej = m_calHitsByStaveLayerModule[is][il][j];
           const float xj = hitj->getPosition()[0];
           const float yj = hitj->getPosition()[1];
@@ -970,57 +996,9 @@ void DDCaloDigi::fillECALGaps(
           }
         };
 
-        if (nHits <= 32) {
-          for (unsigned int i = 0; i < nHits - 1; ++i) {
-            for (unsigned int j = i + 1; j < nHits; ++j) {
-              evalPair(i, j);
-            }
-          }
-        } else {
-          const float pixsizex = (is % 2 == 1) ? m_endcapPixelSizeY[il] : m_endcapPixelSizeX[il];
-          const float pixsizey = (is % 2 == 1) ? m_endcapPixelSizeX[il] : m_endcapPixelSizeY[il];
-          const float tmax = 2.0f * m_barrelPixelSizeT[il] - slop;
-          const float xmax = 2.0f * pixsizex - slop;
-          const float ymax = 2.0f * pixsizey - slop;
-          const float maxDx = std::max(tmax, xmax) + 1.0e-2f;
-          const float maxDy = std::max(tmax, ymax) + 1.0e-2f;
-          const float maxBarrelDz = std::max(2.0f * m_barrelPixelSizeZ[il], 3.0f * m_barrelPixelSizeZ[il]) - slop + 1.0e-2f;
-          const float maxDz = std::max(maxBarrelDz, 100.0f);
-
-          auto& layerHits = m_calHitsByStaveLayer[is][il];
-          order.resize(nHits);
-          for (unsigned int k = 0; k < nHits; ++k) {
-            order[k] = k;
-          }
-          std::sort(order.begin(), order.end(), [&](unsigned int a, unsigned int b) {
-            const float xa = layerHits[a]->getPosition()[0];
-            const float xb = layerHits[b]->getPosition()[0];
-            return (xa < xb) || (xa == xb && a < b);
-          });
-
-          candPairs.clear();
-          for (size_t a = 0; a < nHits; ++a) {
-            const unsigned int u = order[a];
-            const auto posU = layerHits[u]->getPosition();
-            const float xu = posU[0], yu = posU[1], zu = posU[2];
-            for (size_t b = a + 1; b < nHits; ++b) {
-              const unsigned int v = order[b];
-              const auto posV = layerHits[v]->getPosition();
-              if (posV[0] - xu > maxDx) {
-                break;
-              }
-              if (std::abs(posV[1] - yu) <= maxDy && std::abs(posV[2] - zu) <= maxDz) {
-                if (u < v) {
-                  candPairs.emplace_back(u, v);
-                } else {
-                  candPairs.emplace_back(v, u);
-                }
-              }
-            }
-          }
-          std::sort(candPairs.begin(), candPairs.end());
-          for (const auto& pr : candPairs) {
-            evalPair(pr.first, pr.second);
+        for (unsigned int i = 0; i < nHits - 1; ++i) {
+          for (unsigned int j = i + 1; j < nHits; ++j) {
+            evalPair(i, j);
           }
         }
       }

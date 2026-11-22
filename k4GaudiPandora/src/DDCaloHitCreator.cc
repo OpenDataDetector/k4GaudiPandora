@@ -708,10 +708,9 @@ void DDCaloHitCreator::getBarrelCaloHitProperties(
       const uint64_t subdetTag = (&normalVector == &m_settings.m_eCalBarrelNormalVector)
                                      ? 1ULL
                                      : ((&normalVector == &m_settings.m_hCalBarrelNormalVector) ? 2ULL : 0ULL);
-      const bool debugOn = m_algorithm.msgLevel(MSG::DEBUG);
       const uint64_t cacheKey = (subdetTag << 32) | static_cast<uint32_t>(cellID);
 
-      if (subdetTag != 0ULL && !debugOn) {
+      if (subdetTag != 0ULL) {
         const auto it = m_barrelNormalCache.find(cacheKey);
         if (it != m_barrelNormalCache.end()) {
           caloHitParameters.m_cellNormalVector = it->second;
@@ -719,6 +718,7 @@ void DDCaloHitCreator::getBarrelCaloHitProperties(
         }
       }
 
+      const bool debugOn = m_algorithm.msgLevel(MSG::DEBUG);
       auto staveDetElement = m_volumeManager.lookupDetElement(cellID);
       dd4hep::Position local1(0.0, 0.0, 0.0);
       dd4hep::Position local2(normalVector[0], normalVector[1], normalVector[2]);
@@ -739,7 +739,7 @@ void DDCaloHitCreator::getBarrelCaloHitProperties(
 
       pandora::CartesianVector normVec(normal.x(), normal.y(), normal.z());
       caloHitParameters.m_cellNormalVector = normVec;
-      if (subdetTag != 0ULL && (static_cast<uint64_t>(staveDetElement.volumeID()) & ~0xFFFFFFFFULL) == 0ULL) {
+      if (subdetTag != 0ULL && !debugOn && (static_cast<uint64_t>(staveDetElement.volumeID()) & ~0xFFFFFFFFULL) == 0ULL) {
         m_barrelNormalCache.emplace(cacheKey, normVec);
       }
     } else {
