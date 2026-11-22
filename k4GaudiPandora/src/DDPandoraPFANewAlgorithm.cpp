@@ -45,11 +45,64 @@
 #include <DDRec/DetectorData.h>
 
 #include <cstdlib>
+#include <fstream>
 #include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace {
+bool settingsXmlNeedsMCParticles(const std::string& xmlPath) {
+  if (std::getenv("K4ODD_FORCE_MCPARTICLES") != nullptr) {
+    return true;
+  }
+  std::ifstream in(xmlPath);
+  if (!in) {
+    return true;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  std::string xml = ss.str();
+
+  // Strip XML comment blocks <!-- ... -->
+  std::string active;
+  active.reserve(xml.size());
+  size_t pos = 0;
+  while (pos < xml.size()) {
+    size_t cstart = xml.find("<!--", pos);
+    if (cstart == std::string::npos) {
+      active.append(xml, pos, std::string::npos);
+      break;
+    }
+    active.append(xml, pos, cstart - pos);
+    size_t cend = xml.find("-->", cstart + 4);
+    if (cend == std::string::npos) {
+      break;
+    }
+    pos = cend + 3;
+  }
+
+  static const char* const kMcConsumers[] = {
+      "DumpPfosMonitoring",
+      "VisualMonitoring",
+      "EfficiencyMonitoring",
+      "Perfect",
+      "Cheating",
+      "EventWriting",
+      "<ShouldMakePdfHistograms>true",
+      "<ShouldMakePdfHistograms>1",
+      "<McMonitoring>true",
+      "<McMonitoring>1",
+  };
+  for (const char* token : kMcConsumers) {
+    if (active.find(token) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
 
 double getFieldFromCompact() {
   dd4hep::Detector& mainDetector = dd4hep::Detector::getInstance();
@@ -162,6 +215,9 @@ StatusCode DDPandoraPFANewAlgorithm::initialize() {
   PANDORA_THROW_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=,
                           PandoraApi::ReadSettings(m_pPandora, m_settings.m_pandoraSettingsXmlFile))
 
+  m_needsMCParticles = settingsXmlNeedsMCParticles(m_settings.m_pandoraSettingsXmlFile);
+  info() << "DDPandoraPFANewAlgorithm: m_needsMCParticles=" << m_needsMCParticles << endmsg;
+
   return StatusCode::SUCCESS;
 }
 
@@ -182,8 +238,10 @@ DDPandoraPFANewAlgorithm::operator()(const std::vector<const edm4hep::MCParticle
                                          caloLinkCollections) const {
   try {
 
-    PANDORA_THROW_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=,
-                            m_pDDMCParticleCreator->CreateMCParticles(MCParticleCollections))
+    if (m_needsMCParticles) {
+      PANDORA_THROW_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=,
+                              m_pDDMCParticleCreator->CreateMCParticles(MCParticleCollections))
+    }
 
     PANDORA_THROW_RESULT_IF(
         pandora::STATUS_CODE_SUCCESS, !=,
@@ -244,10 +302,12 @@ DDPandoraPFANewAlgorithm::operator()(const std::vector<const edm4hep::MCParticle
                                                              mCalHitCollectionsVector, lCalHitCollectionsVector,
                                                              lhCalHitCollectionsVector))
 
-    PANDORA_THROW_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=,
-                            m_pDDMCParticleCreator->CreateCaloHitToMCParticleRelationships(
-                                caloLinkCollections, eCalHitCollectionsMap, hCalHitCollectionsVector,
-                                mCalHitCollectionsVector, lCalHitCollectionsVector, lhCalHitCollectionsVector))
+    if (m_needsMCParticles) {
+      PANDORA_THROW_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=,
+                              m_pDDMCParticleCreator->CreateCaloHitToMCParticleRelationships(
+                                  caloLinkCollections, eCalHitCollectionsMap, hCalHitCollectionsVector,
+                                  mCalHitCollectionsVector, lCalHitCollectionsVector, lhCalHitCollectionsVector))
+    }
 
     PANDORA_THROW_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=, PandoraApi::ProcessEvent(m_pPandora))
 
@@ -259,7 +319,7 @@ DDPandoraPFANewAlgorithm::operator()(const std::vector<const edm4hep::MCParticle
                             m_pfoCreator->CreateParticleFlowObjects(
                                 pClusterCollection, pReconstructedParticleCollection, pStartVertexCollection))
     PANDORA_THROW_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=, PandoraApi::Reset(m_pPandora))
-    // Reset();
+    this->reset();
 
     return std::make_tuple(std::move(pClusterCollection), std::move(pReconstructedParticleCollection),
                            std::move(pStartVertexCollection));

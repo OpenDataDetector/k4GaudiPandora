@@ -155,8 +155,11 @@ DDTrackCreatorCLIC::DDTrackCreatorCLIC(const Settings& settings, pandora::Pandor
 pandora::StatusCode DDTrackCreatorCLIC::CreateTracks(const std::vector<edm4hep::Track>& tracks) {
   /// FIXME: Should really move to using surfaces
   for (const auto& pTrack : tracks) {
-    m_algorithm.debug()
-        << " Warning! Ignoring expected number of hits and other hit number cuts. Should eventually change!" << endmsg;
+    if (m_algorithm.msgLevel(MSG::DEBUG)) {
+      m_algorithm.debug()
+          << " Warning! Ignoring expected number of hits and other hit number cuts. Should eventually change!"
+          << endmsg;
+    }
 
     // Take the first track state for the parameters
     if (pTrack.getTrackStates().empty()) {
@@ -262,7 +265,9 @@ bool DDTrackCreatorCLIC::PassesQualityCuts(const edm4hep::Track& pTrack,
     return false;
   }
 
-  m_algorithm.debug() << " TEMPORARILY ACCEPT TRACK WITHOUT CUTS (should change!)" << pTrack << endmsg;
+  if (m_algorithm.msgLevel(MSG::DEBUG)) {
+    m_algorithm.debug() << " TEMPORARILY ACCEPT TRACK WITHOUT CUTS (should change!)" << pTrack << endmsg;
+  }
   return true;
 
   // Require reasonable number of Tracker hits

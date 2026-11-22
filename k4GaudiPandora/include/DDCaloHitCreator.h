@@ -25,6 +25,7 @@
 #include <DD4hep/DetElement.h>
 #include <DD4hep/Detector.h>
 #include <DDRec/DetectorData.h>
+#include <DDSegmentation/BitFieldCoder.h>
 
 #include <edm4hep/CalorimeterHit.h>
 #include <edm4hep/CalorimeterHitCollection.h>
@@ -241,6 +242,33 @@ protected:
 
   float m_hCalBarrelLayerThickness; ///< HCal barrel layer thickness
   float m_hCalEndCapLayerThickness; ///< HCal endcap layer thickness
+
+  struct PrecomputedLayer {
+    float cellSize0{0.f};
+    float cellSize1{0.f};
+    float cellThickness{0.f};
+    float nRadLengths{0.f};
+    float nIntLengths{0.f};
+    float absorberCorrection{1.f};
+    bool valid{false};
+  };
+
+  static std::vector<PrecomputedLayer>
+  buildLayerCache(const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer>& layers);
+
+  std::vector<PrecomputedLayer> m_ecalBarrelLayerCache;
+  std::vector<PrecomputedLayer> m_ecalEndcapLayerCache;
+  std::vector<PrecomputedLayer> m_hcalBarrelLayerCache;
+  std::vector<PrecomputedLayer> m_hcalEndcapLayerCache;
+  std::vector<std::pair<float, float>> m_hcalBarrelOuterCosSin;
+  std::vector<std::pair<float, float>> m_hcalEndcapInnerCosSin;
+
+  dd4hep::DDSegmentation::BitFieldCoder m_bitFieldCoder{
+      "system:5,side:2,module:8,stave:4,layer:9,submodule:4,x:32:-16,y:-16"};
+  const dd4hep::DDSegmentation::BitFieldElement* m_layerField{nullptr};
+  const dd4hep::DDSegmentation::BitFieldElement* m_systemField{nullptr};
+
+  mutable std::unordered_map<uint64_t, pandora::CartesianVector> m_barrelNormalCache;
 
   CalorimeterHitVector m_calorimeterHitVector; ///< The calorimeter hit vector
   mutable std::unordered_map<uint64_t, const edm4hep::CalorimeterHit*>

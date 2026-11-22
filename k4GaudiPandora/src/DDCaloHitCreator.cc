@@ -39,12 +39,59 @@
 #include <string>
 #include <vector>
 
-// dd4hep::rec::LayeredCalorimeterData * getExtension(std::string detectorName);
 dd4hep::rec::LayeredCalorimeterData* getExtension(unsigned int includeFlag, unsigned int excludeFlag = 0);
 
-// double getCoilOuterR();
+std::vector<DDCaloHitCreator::PrecomputedLayer>
+DDCaloHitCreator::buildLayerCache(const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer>& layers) {
+  std::vector<PrecomputedLayer> out(layers.size());
+  float firstNonZeroAbsorber = -1.f;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    float absorberThickness = (layers[i].inner_thickness - layers[i].sensitive_thickness / 2.0) / dd4hep::mm;
+    if (i > 0) {
+      absorberThickness += (layers[i - 1].outer_thickness - layers[i - 1].sensitive_thickness / 2.0) / dd4hep::mm;
+    }
+    if (absorberThickness >= std::numeric_limits<float>::epsilon()) {
+      firstNonZeroAbsorber = absorberThickness;
+      break;
+    }
+  }
 
-/// FIXME: HANDLE PROBLEM WHEN EXTENSION IS MISSING
+  for (size_t physicalLayer = 0; physicalLayer < layers.size(); ++physicalLayer) {
+    PrecomputedLayer entry;
+    entry.cellSize0 = layers[physicalLayer].cellSize0 / dd4hep::mm;
+    entry.cellSize1 = layers[physicalLayer].cellSize1 / dd4hep::mm;
+
+    double thickness =
+        (layers[physicalLayer].inner_thickness + layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+    double nRadLengths = layers[physicalLayer].inner_nRadiationLengths;
+    double nIntLengths = layers[physicalLayer].inner_nInteractionLengths;
+    double layerAbsorberThickness =
+        (layers[physicalLayer].inner_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+
+    if (physicalLayer > 0) {
+      thickness +=
+          (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+      nRadLengths += layers[physicalLayer - 1].outer_nRadiationLengths;
+      nIntLengths += layers[physicalLayer - 1].outer_nInteractionLengths;
+      layerAbsorberThickness +=
+          (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+    }
+
+    entry.cellThickness = static_cast<float>(thickness);
+    entry.nRadLengths = static_cast<float>(nRadLengths);
+    entry.nIntLengths = static_cast<float>(nIntLengths);
+    entry.valid = !(entry.nRadLengths < std::numeric_limits<float>::epsilon() ||
+                    entry.nIntLengths < std::numeric_limits<float>::epsilon());
+
+    entry.absorberCorrection = 1.0f;
+    if (firstNonZeroAbsorber >= 0.f && layerAbsorberThickness > std::numeric_limits<float>::epsilon()) {
+      entry.absorberCorrection = firstNonZeroAbsorber / layerAbsorberThickness;
+    }
+    out[physicalLayer] = entry;
+  }
+  return out;
+}
+
 DDCaloHitCreator::DDCaloHitCreator(const Settings& settings, pandora::Pandora& pandora,
                                    const Gaudi::Algorithm* algorithm)
     : m_settings(settings), m_pandora(pandora), m_hCalBarrelLayerThickness(0.f), m_hCalEndCapLayerThickness(0.f),
@@ -67,6 +114,43 @@ DDCaloHitCreator::DDCaloHitCreator(const Settings& settings, pandora::Pandora& p
       (m_hCalBarrelLayerThickness < std::numeric_limits<float>::epsilon()))
     throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
 
+  m_hcalBarrelLayerCache = buildLayerCache(barrelLayers);
+  m_hcalEndcapLayerCache = buildLayerCache(endcapLayers);
+
+  try {
+    const auto& ecalBarrelLayers =
+        getExtension((dd4hep::DetType::CALORIMETER | dd4hep::DetType::ELECTROMAGNETIC | dd4hep::DetType::BARREL),
+                     (dd4hep::DetType::AUXILIARY | dd4hep::DetType::FORWARD))
+            ->layers;
+    const auto& ecalEndcapLayers =
+        getExtension((dd4hep::DetType::CALORIMETER | dd4hep::DetType::ELECTROMAGNETIC | dd4hep::DetType::ENDCAP),
+                     (dd4hep::DetType::AUXILIARY | dd4hep::DetType::FORWARD))
+            ->layers;
+    m_ecalBarrelLayerCache = buildLayerCache(ecalBarrelLayers);
+    m_ecalEndcapLayerCache = buildLayerCache(ecalEndcapLayers);
+  } catch (...) {
+  }
+
+  auto buildCosSin = [](unsigned int sym, float phi0) {
+    std::vector<std::pair<float, float>> out;
+    if (sym > 2) {
+      out.reserve(sym);
+      const float twoPi = 2.f * M_PI;
+      for (unsigned int i = 0; i < sym; ++i) {
+        const float phi = phi0 + i * twoPi / static_cast<float>(sym);
+        out.emplace_back(std::cos(phi), std::sin(phi));
+      }
+    }
+    return out;
+  };
+  m_hcalBarrelOuterCosSin = buildCosSin(m_settings.m_hCalBarrelOuterSymmetry, m_settings.m_hCalBarrelOuterPhi0);
+  m_hcalEndcapInnerCosSin = buildCosSin(static_cast<unsigned int>(m_settings.m_hCalEndCapInnerSymmetryOrder),
+                                        m_settings.m_hCalEndCapInnerPhiCoordinate);
+
+  m_layerField = &m_bitFieldCoder["layer"];
+  m_systemField = &m_bitFieldCoder["system"];
+  m_barrelNormalCache.reserve(2048);
+
   dd4hep::Detector& theDetector = dd4hep::Detector::getInstance();
   m_volumeManager = theDetector.volumeManager();
   if (!m_volumeManager.isValid()) {
@@ -83,7 +167,6 @@ DDCaloHitCreator::createCaloHits(const std::map<std::string, std::vector<edm4hep
                                  const std::vector<edm4hep::CalorimeterHit>& muonCaloHits,
                                  const std::vector<edm4hep::CalorimeterHit>& lCalCaloHits,
                                  const std::vector<edm4hep::CalorimeterHit>& lhCalCaloHits) const {
-  m_caloHitLookup.clear();
   PANDORA_RETURN_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=, createECalCaloHits(eCaloHitsMap))
   PANDORA_RETURN_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=, createHCalCaloHits(hCalCaloHits))
   PANDORA_RETURN_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=, createMuonCaloHits(muonCaloHits))
@@ -97,86 +180,114 @@ DDCaloHitCreator::createCaloHits(const std::map<std::string, std::vector<edm4hep
 pandora::StatusCode DDCaloHitCreator::createECalCaloHits(
     const std::map<std::string, std::vector<edm4hep::CalorimeterHit>>& inputECalCaloHits) const {
 
-  std::string initString = "system:5,side:2,module:8,stave:4,layer:9,submodule:4,x:32:-16,y:-16";
-  dd4hep::DDSegmentation::BitFieldCoder bitFieldCoder(initString);
-
   for (const auto& [originalCollectionName, hits] : inputECalCaloHits) {
     if (hits.empty()) {
       continue;
     }
-    const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer>& barrelLayers =
-        getExtension((dd4hep::DetType::CALORIMETER | dd4hep::DetType::ELECTROMAGNETIC | dd4hep::DetType::BARREL),
-                     (dd4hep::DetType::AUXILIARY | dd4hep::DetType::FORWARD))
-            ->layers;
-    const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer>& endcapLayers =
-        getExtension((dd4hep::DetType::CALORIMETER | dd4hep::DetType::ELECTROMAGNETIC | dd4hep::DetType::ENDCAP),
-                     (dd4hep::DetType::AUXILIARY | dd4hep::DetType::FORWARD))
-            ->layers;
-
-    if (barrelLayers.empty() || endcapLayers.empty()) {
+    if (m_ecalBarrelLayerCache.empty() || m_ecalEndcapLayerCache.empty()) {
       m_algorithm.error() << "Layer information missing for ECAL!" << endmsg;
       return pandora::STATUS_CODE_FAILURE;
     }
 
+    float baseECalToMip = m_settings.m_eCalToMip;
+    float baseECalMipThreshold = m_settings.m_eCalMipThreshold;
+    float baseECalToEMGeV = m_settings.m_eCalToEMGeV;
+    float baseECalToHadGeVBarrel = m_settings.m_eCalToHadGeVBarrel;
+    float baseECalToHadGeVEndCap = m_settings.m_eCalToHadGeVEndCap;
+
+    if (m_settings.m_useEcalScLayers) {
+      std::string collectionName = originalCollectionName;
+      std::ranges::transform(collectionName, collectionName.begin(),
+                             [](unsigned char c) { return std::tolower(c); });
+
+      if (originalCollectionName.find("ecal") == std::string::npos) {
+        m_algorithm.warning() << "WARNING: Mismatching hybrid ECal collection name: " << originalCollectionName
+                              << endmsg;
+      }
+
+      if (originalCollectionName.find("si") != std::string::npos) {
+        baseECalToMip = m_settings.m_eCalSiToMip;
+        baseECalMipThreshold = m_settings.m_eCalSiMipThreshold;
+        baseECalToEMGeV = m_settings.m_eCalSiToEMGeV;
+        baseECalToHadGeVBarrel = m_settings.m_eCalSiToHadGeVBarrel;
+        baseECalToHadGeVEndCap = m_settings.m_eCalSiToHadGeVEndCap;
+      } else if (originalCollectionName.find("sc") != std::string::npos) {
+        baseECalToMip = m_settings.m_eCalScToMip;
+        baseECalMipThreshold = m_settings.m_eCalScMipThreshold;
+        baseECalToEMGeV = m_settings.m_eCalScToEMGeV;
+        baseECalToHadGeVBarrel = m_settings.m_eCalScToHadGeVBarrel;
+        baseECalToHadGeVEndCap = m_settings.m_eCalScToHadGeVEndCap;
+      }
+    }
+
+    const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer> dummyLayers;
+
     for (const auto& hit : hits) {
       try {
-
-        float absorberCorrection = 1.0;
-        float eCalToMip = m_settings.m_eCalToMip;
-        float eCalMipThreshold = m_settings.m_eCalMipThreshold;
-        float eCalToEMGeV = m_settings.m_eCalToEMGeV;
-        float eCalToHadGeVBarrel = m_settings.m_eCalToHadGeVBarrel;
-        float eCalToHadGeVEndCap = m_settings.m_eCalToHadGeVEndCap;
-
-        if (m_settings.m_useEcalScLayers) {
-          std::string collectionName = originalCollectionName;
-          std::ranges::transform(collectionName, collectionName.begin(),
-                                 [](unsigned char c) { return std::tolower(c); });
-
-          if (originalCollectionName.find("ecal") == std::string::npos) {
-            m_algorithm.warning() << "WARNING: Mismatching hybrid ECal collection name: " << originalCollectionName
-                                  << endmsg;
-          }
-
-          if (originalCollectionName.find("si") != std::string::npos) {
-            eCalToMip = m_settings.m_eCalSiToMip;
-            eCalMipThreshold = m_settings.m_eCalSiMipThreshold;
-            eCalToEMGeV = m_settings.m_eCalSiToEMGeV;
-            eCalToHadGeVBarrel = m_settings.m_eCalSiToHadGeVBarrel;
-            eCalToHadGeVEndCap = m_settings.m_eCalSiToHadGeVEndCap;
-          } else if (originalCollectionName.find("sc") != std::string::npos) {
-            eCalToMip = m_settings.m_eCalScToMip;
-            eCalMipThreshold = m_settings.m_eCalScMipThreshold;
-            eCalToEMGeV = m_settings.m_eCalScToEMGeV;
-            eCalToHadGeVBarrel = m_settings.m_eCalScToHadGeVBarrel;
-            eCalToHadGeVEndCap = m_settings.m_eCalScToHadGeVEndCap;
-          }
-        }
+        float absorberCorrection = 1.0f;
 
         PandoraApi::CaloHit::Parameters caloHitParameters;
         caloHitParameters.m_hitType = pandora::ECAL;
         caloHitParameters.m_isDigital = false;
-        caloHitParameters.m_layer = bitFieldCoder.get(hit.getCellID(), "layer");
+        const auto cellID = hit.getCellID();
+        const unsigned int layerVal = static_cast<unsigned int>(m_layerField->value(cellID));
+        caloHitParameters.m_layer = layerVal;
         caloHitParameters.m_isInOuterSamplingLayer = false;
         this->getCommonCaloHitProperties(hit, caloHitParameters);
 
-        if ((!m_settings.m_useSystemId && std::fabs(hit.getPosition()[2]) < m_settings.m_eCalBarrelOuterZ) ||
-            (m_settings.m_useSystemId &&
-             bitFieldCoder.get(hit.getCellID(), "system") == m_settings.m_ecalBarrelSystemId)) {
-          this->getBarrelCaloHitProperties(hit, barrelLayers, m_settings.m_eCalBarrelInnerSymmetry, caloHitParameters,
+        const bool isBarrel =
+            (!m_settings.m_useSystemId && std::fabs(hit.getPosition()[2]) < m_settings.m_eCalBarrelOuterZ) ||
+            (m_settings.m_useSystemId && m_systemField->value(cellID) == m_settings.m_ecalBarrelSystemId);
+
+        if (isBarrel) {
+          const int physicalLayer =
+              std::min(static_cast<int>(layerVal), static_cast<int>(m_ecalBarrelLayerCache.size() - 1));
+          const PrecomputedLayer& pl = m_ecalBarrelLayerCache[physicalLayer];
+          if (!pl.valid) {
+            m_algorithm.warning()
+                << "CaloHitCreator::getBarrelCaloHitProperties: Calo hit has 0 radiation or interaction length."
+                << endmsg;
+            throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+          }
+          caloHitParameters.m_hitRegion = pandora::BARREL;
+          caloHitParameters.m_cellSize0 = pl.cellSize0;
+          caloHitParameters.m_cellSize1 = pl.cellSize1;
+          caloHitParameters.m_cellThickness = pl.cellThickness;
+          caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
+          caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
+          absorberCorrection = pl.absorberCorrection;
+
+          this->getBarrelCaloHitProperties(hit, dummyLayers, m_settings.m_eCalBarrelInnerSymmetry, caloHitParameters,
                                            m_settings.m_eCalBarrelNormalVector, absorberCorrection);
-          caloHitParameters.m_hadronicEnergy = eCalToHadGeVBarrel * hit.getEnergy();
+          caloHitParameters.m_hadronicEnergy = baseECalToHadGeVBarrel * hit.getEnergy();
         } else {
-          this->getEndCapCaloHitProperties(hit, endcapLayers, caloHitParameters, absorberCorrection);
-          caloHitParameters.m_hadronicEnergy = eCalToHadGeVEndCap * hit.getEnergy();
+          const int physicalLayer =
+              std::min(static_cast<int>(layerVal), static_cast<int>(m_ecalEndcapLayerCache.size() - 1));
+          const PrecomputedLayer& pl = m_ecalEndcapLayerCache[physicalLayer];
+          if (!pl.valid) {
+            m_algorithm.warning() << "CaloHitCreator::GetEndCapCaloHitProperties: Calo hit has 0 radiation length or "
+                                     "interaction length. Not creating a Pandora calo hit."
+                                  << endmsg;
+            throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+          }
+          caloHitParameters.m_hitRegion = pandora::ENDCAP;
+          caloHitParameters.m_cellSize0 = pl.cellSize0;
+          caloHitParameters.m_cellSize1 = pl.cellSize1;
+          caloHitParameters.m_cellThickness = pl.cellThickness;
+          caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
+          caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
+          absorberCorrection = pl.absorberCorrection;
+          caloHitParameters.m_cellNormalVector =
+              (hit.getPosition()[2] > 0) ? pandora::CartesianVector(0, 0, 1) : pandora::CartesianVector(0, 0, -1);
+          caloHitParameters.m_hadronicEnergy = baseECalToHadGeVEndCap * hit.getEnergy();
         }
 
-        caloHitParameters.m_mipEquivalentEnergy = hit.getEnergy() * eCalToMip * absorberCorrection;
+        caloHitParameters.m_mipEquivalentEnergy = hit.getEnergy() * baseECalToMip * absorberCorrection;
 
-        if (caloHitParameters.m_mipEquivalentEnergy.Get() < eCalMipThreshold)
+        if (caloHitParameters.m_mipEquivalentEnergy.Get() < baseECalMipThreshold)
           continue;
 
-        caloHitParameters.m_electromagneticEnergy = eCalToEMGeV * hit.getEnergy();
+        caloHitParameters.m_electromagneticEnergy = baseECalToEMGeV * hit.getEnergy();
 
         if (m_settings.m_stripSplittingOn) {
           const float splitCellSize =
@@ -204,40 +315,64 @@ DDCaloHitCreator::createHCalCaloHits(const std::vector<edm4hep::CalorimeterHit>&
   if (hCalCaloHits.empty())
     return pandora::STATUS_CODE_SUCCESS;
 
-  // Retrieve calorimeter layers from dd4hep
-  const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer>& barrelLayers =
-      getExtension((dd4hep::DetType::CALORIMETER | dd4hep::DetType::HADRONIC | dd4hep::DetType::BARREL),
-                   (dd4hep::DetType::AUXILIARY | dd4hep::DetType::FORWARD))
-          ->layers;
-  const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer>& endcapLayers =
-      getExtension((dd4hep::DetType::CALORIMETER | dd4hep::DetType::HADRONIC | dd4hep::DetType::ENDCAP),
-                   (dd4hep::DetType::AUXILIARY | dd4hep::DetType::FORWARD))
-          ->layers;
-
-  if (barrelLayers.empty() || endcapLayers.empty()) {
+  if (m_hcalBarrelLayerCache.empty() || m_hcalEndcapLayerCache.empty()) {
     m_algorithm.error() << "Layer information missing for HCAL!" << endmsg;
     return pandora::STATUS_CODE_FAILURE;
   }
 
-  std::string initString = "system:5,side:2,module:8,stave:4,layer:9,submodule:4,x:32:-16,y:-16";
-  dd4hep::DDSegmentation::BitFieldCoder bitFieldCoder(initString);
+  const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer> dummyLayers;
 
   for (const auto& hit : hCalCaloHits) {
     try {
       PandoraApi::CaloHit::Parameters caloHitParameters;
       caloHitParameters.m_hitType = pandora::HCAL;
       caloHitParameters.m_isDigital = false;
-      caloHitParameters.m_layer = bitFieldCoder.get(hit.getCellID(), "layer");
+      const unsigned int layerVal = static_cast<unsigned int>(m_layerField->value(hit.getCellID()));
+      caloHitParameters.m_layer = layerVal;
       caloHitParameters.m_isInOuterSamplingLayer = (this->getNLayersFromEdge(hit) <= m_settings.m_nOuterSamplingLayers);
       this->getCommonCaloHitProperties(hit, caloHitParameters);
 
-      float absorberCorrection = 1.0;
+      float absorberCorrection = 1.0f;
 
       if (std::fabs(hit.getPosition()[2]) < m_settings.m_hCalBarrelOuterZ) {
-        this->getBarrelCaloHitProperties(hit, barrelLayers, m_settings.m_hCalBarrelInnerSymmetry, caloHitParameters,
+        const int physicalLayer =
+            std::min(static_cast<int>(layerVal), static_cast<int>(m_hcalBarrelLayerCache.size() - 1));
+        const PrecomputedLayer& pl = m_hcalBarrelLayerCache[physicalLayer];
+        if (!pl.valid) {
+          m_algorithm.warning()
+              << "CaloHitCreator::getBarrelCaloHitProperties: Calo hit has 0 radiation or interaction length."
+              << endmsg;
+          throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+        }
+        caloHitParameters.m_hitRegion = pandora::BARREL;
+        caloHitParameters.m_cellSize0 = pl.cellSize0;
+        caloHitParameters.m_cellSize1 = pl.cellSize1;
+        caloHitParameters.m_cellThickness = pl.cellThickness;
+        caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
+        caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
+        absorberCorrection = pl.absorberCorrection;
+
+        this->getBarrelCaloHitProperties(hit, dummyLayers, m_settings.m_hCalBarrelInnerSymmetry, caloHitParameters,
                                          m_settings.m_hCalBarrelNormalVector, absorberCorrection);
       } else {
-        this->getEndCapCaloHitProperties(hit, endcapLayers, caloHitParameters, absorberCorrection);
+        const int physicalLayer =
+            std::min(static_cast<int>(layerVal), static_cast<int>(m_hcalEndcapLayerCache.size() - 1));
+        const PrecomputedLayer& pl = m_hcalEndcapLayerCache[physicalLayer];
+        if (!pl.valid) {
+          m_algorithm.warning() << "CaloHitCreator::GetEndCapCaloHitProperties: Calo hit has 0 radiation length or "
+                                   "interaction length. Not creating a Pandora calo hit."
+                                << endmsg;
+          throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+        }
+        caloHitParameters.m_hitRegion = pandora::ENDCAP;
+        caloHitParameters.m_cellSize0 = pl.cellSize0;
+        caloHitParameters.m_cellSize1 = pl.cellSize1;
+        caloHitParameters.m_cellThickness = pl.cellThickness;
+        caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
+        caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
+        absorberCorrection = pl.absorberCorrection;
+        caloHitParameters.m_cellNormalVector =
+            (hit.getPosition()[2] > 0) ? pandora::CartesianVector(0, 0, 1) : pandora::CartesianVector(0, 0, -1);
       }
 
       caloHitParameters.m_mipEquivalentEnergy = hit.getEnergy() * m_settings.m_hCalToMip * absorberCorrection;
@@ -268,10 +403,6 @@ DDCaloHitCreator::createMuonCaloHits(const std::vector<edm4hep::CalorimeterHit>&
   if (muonCaloHits.empty())
     return pandora::STATUS_CODE_SUCCESS;
 
-  // Initialize BitFieldCoder with proper encoding string
-  std::string initString = "system:5,side:2,module:8,stave:4,layer:9,submodule:4,x:32:-16,y:-16";
-  dd4hep::DDSegmentation::BitFieldCoder bitFieldCoder(initString);
-
   const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer>& barrelLayers =
       getExtension((dd4hep::DetType::CALORIMETER | dd4hep::DetType::MUON | dd4hep::DetType::BARREL),
                    (dd4hep::DetType::AUXILIARY | dd4hep::DetType::FORWARD))
@@ -290,7 +421,7 @@ DDCaloHitCreator::createMuonCaloHits(const std::vector<edm4hep::CalorimeterHit>&
     try {
       PandoraApi::CaloHit::Parameters caloHitParameters;
       caloHitParameters.m_hitType = pandora::MUON;
-      caloHitParameters.m_layer = bitFieldCoder.get(hit.getCellID(), "layer");
+      caloHitParameters.m_layer = static_cast<unsigned int>(m_layerField->value(hit.getCellID()));
       caloHitParameters.m_isInOuterSamplingLayer = true;
       this->getCommonCaloHitProperties(hit, caloHitParameters);
 
@@ -347,9 +478,6 @@ DDCaloHitCreator::createLCalCaloHits(const std::vector<edm4hep::CalorimeterHit>&
   if (inputLCalCaloHits.empty())
     return pandora::STATUS_CODE_SUCCESS;
 
-  std::string initString = "system:5,side:2,module:8,stave:4,layer:9,submodule:4,x:32:-16,y:-16";
-  dd4hep::DDSegmentation::BitFieldCoder bitFieldCoder(initString);
-
   const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer>& endcapLayers =
       getExtension(dd4hep::DetType::CALORIMETER | dd4hep::DetType::ENDCAP | dd4hep::DetType::ELECTROMAGNETIC |
                        dd4hep::DetType::FORWARD,
@@ -366,7 +494,7 @@ DDCaloHitCreator::createLCalCaloHits(const std::vector<edm4hep::CalorimeterHit>&
       PandoraApi::CaloHit::Parameters caloHitParameters;
       caloHitParameters.m_hitType = pandora::ECAL;
       caloHitParameters.m_isDigital = false;
-      caloHitParameters.m_layer = bitFieldCoder.get(hit.getCellID(), "layer");
+      caloHitParameters.m_layer = static_cast<unsigned int>(m_layerField->value(hit.getCellID()));
       caloHitParameters.m_isInOuterSamplingLayer = false;
       this->getCommonCaloHitProperties(hit, caloHitParameters);
 
@@ -400,9 +528,6 @@ DDCaloHitCreator::createLHCalCaloHits(const std::vector<edm4hep::CalorimeterHit>
   if (LHCalCaloHits.empty())
     return pandora::STATUS_CODE_SUCCESS;
 
-  std::string initString = "system:5,side:2,module:8,stave:4,layer:9,submodule:4,x:32:-16,y:-16";
-  dd4hep::DDSegmentation::BitFieldCoder bitFieldCoder(initString);
-
   const std::vector<dd4hep::rec::LayeredCalorimeterStruct::Layer>& endcapLayers =
       getExtension(dd4hep::DetType::CALORIMETER | dd4hep::DetType::ENDCAP | dd4hep::DetType::HADRONIC |
                        dd4hep::DetType::FORWARD,
@@ -419,7 +544,7 @@ DDCaloHitCreator::createLHCalCaloHits(const std::vector<edm4hep::CalorimeterHit>
       PandoraApi::CaloHit::Parameters caloHitParameters;
       caloHitParameters.m_hitType = pandora::HCAL;
       caloHitParameters.m_isDigital = false;
-      caloHitParameters.m_layer = bitFieldCoder.get(hit.getCellID(), "layer");
+      caloHitParameters.m_layer = static_cast<unsigned int>(m_layerField->value(hit.getCellID()));
       caloHitParameters.m_isInOuterSamplingLayer = (this->getNLayersFromEdge(hit) <= m_settings.m_nOuterSamplingLayers);
       this->getCommonCaloHitProperties(hit, caloHitParameters);
 
@@ -452,13 +577,6 @@ void DDCaloHitCreator::getCommonCaloHitProperties(const edm4hep::CalorimeterHit&
                                                   PandoraApi::CaloHit::Parameters& caloHitParameters) const {
   const auto position = hit.getPosition();
   const pandora::CartesianVector positionVector(position.x, position.y, position.z);
-  // Parent address = the address of this hit handle inside the event-local input vectors that
-  // DDPandoraPFANewAlgorithm builds and passes (by const reference) to both this creator and
-  // DDMCParticleCreator; they live until the PFOs are exported. A collectionID/index key is NOT
-  // unique here: the digi collections are produced in the same job and carry no collection ID
-  // yet, so the key reduced to the index and hits of different collections overwrote each other
-  // (cluster->hit links and positions pointed at the wrong cells; found in ColliderML v20).
-  const auto hitKey = reinterpret_cast<uint64_t>(&hit);
 
   caloHitParameters.m_cellGeometry = pandora::RECTANGULAR;
   caloHitParameters.m_positionVector = positionVector;
@@ -466,7 +584,6 @@ void DDCaloHitCreator::getCommonCaloHitProperties(const edm4hep::CalorimeterHit&
   caloHitParameters.m_pParentAddress = &hit;
   caloHitParameters.m_inputEnergy = hit.getEnergy();
   caloHitParameters.m_time = hit.getTime();
-  m_caloHitLookup[hitKey] = &hit;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -476,62 +593,57 @@ void DDCaloHitCreator::getEndCapCaloHitProperties(
     PandoraApi::CaloHit::Parameters& caloHitParameters, float& absorberCorrection) const {
   caloHitParameters.m_hitRegion = pandora::ENDCAP;
 
-  // Determine physical layer index
-  const int physicalLayer =
-      std::min(static_cast<int>(caloHitParameters.m_layer.Get()), static_cast<int>(layers.size() - 1));
+  if (!layers.empty()) {
+    const int physicalLayer =
+        std::min(static_cast<int>(caloHitParameters.m_layer.Get()), static_cast<int>(layers.size() - 1));
 
-  caloHitParameters.m_cellSize0 = layers[physicalLayer].cellSize0 / dd4hep::mm;
-  caloHitParameters.m_cellSize1 = layers[physicalLayer].cellSize1 / dd4hep::mm;
+    caloHitParameters.m_cellSize0 = layers[physicalLayer].cellSize0 / dd4hep::mm;
+    caloHitParameters.m_cellSize1 = layers[physicalLayer].cellSize1 / dd4hep::mm;
 
-  double thickness =
-      (layers[physicalLayer].inner_thickness + layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
-  double nRadLengths = layers[physicalLayer].inner_nRadiationLengths;
-  double nIntLengths = layers[physicalLayer].inner_nInteractionLengths;
-  double layerAbsorberThickness =
-      (layers[physicalLayer].inner_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+    double thickness =
+        (layers[physicalLayer].inner_thickness + layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+    double nRadLengths = layers[physicalLayer].inner_nRadiationLengths;
+    double nIntLengths = layers[physicalLayer].inner_nInteractionLengths;
+    double layerAbsorberThickness =
+        (layers[physicalLayer].inner_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
 
-  if (physicalLayer > 0) {
-    thickness +=
-        (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
-    nRadLengths += layers[physicalLayer - 1].outer_nRadiationLengths;
-    nIntLengths += layers[physicalLayer - 1].outer_nInteractionLengths;
-    layerAbsorberThickness +=
-        (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
-  }
-
-  caloHitParameters.m_cellThickness = thickness;
-  caloHitParameters.m_nCellRadiationLengths = nRadLengths;
-  caloHitParameters.m_nCellInteractionLengths = nIntLengths;
-
-  if (caloHitParameters.m_nCellRadiationLengths.Get() < std::numeric_limits<float>::epsilon() ||
-      caloHitParameters.m_nCellInteractionLengths.Get() < std::numeric_limits<float>::epsilon()) {
-    m_algorithm.warning() << "CaloHitCreator::GetEndCapCaloHitProperties: Calo hit has 0 radiation length or "
-                             "interaction length. Not creating a Pandora calo hit."
-                          << endmsg;
-    throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
-  }
-
-  // Compute absorber correction factor
-  absorberCorrection = 1.0;
-  for (size_t i = 0; i < layers.size(); ++i) {
-    float absorberThickness = (layers[i].inner_thickness - layers[i].sensitive_thickness / 2.0) / dd4hep::mm;
-
-    if (i > 0) {
-      absorberThickness += (layers[i - 1].outer_thickness - layers[i - 1].sensitive_thickness / 2.0) / dd4hep::mm;
+    if (physicalLayer > 0) {
+      thickness +=
+          (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+      nRadLengths += layers[physicalLayer - 1].outer_nRadiationLengths;
+      nIntLengths += layers[physicalLayer - 1].outer_nInteractionLengths;
+      layerAbsorberThickness +=
+          (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
     }
 
-    if (absorberThickness < std::numeric_limits<float>::epsilon()) {
-      continue;
+    caloHitParameters.m_cellThickness = thickness;
+    caloHitParameters.m_nCellRadiationLengths = nRadLengths;
+    caloHitParameters.m_nCellInteractionLengths = nIntLengths;
+
+    if (caloHitParameters.m_nCellRadiationLengths.Get() < std::numeric_limits<float>::epsilon() ||
+        caloHitParameters.m_nCellInteractionLengths.Get() < std::numeric_limits<float>::epsilon()) {
+      m_algorithm.warning() << "CaloHitCreator::GetEndCapCaloHitProperties: Calo hit has 0 radiation length or "
+                               "interaction length. Not creating a Pandora calo hit."
+                            << endmsg;
+      throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
     }
 
-    if (layerAbsorberThickness > std::numeric_limits<float>::epsilon()) {
-      absorberCorrection = absorberThickness / layerAbsorberThickness;
+    absorberCorrection = 1.0;
+    for (size_t i = 0; i < layers.size(); ++i) {
+      float absorberThickness = (layers[i].inner_thickness - layers[i].sensitive_thickness / 2.0) / dd4hep::mm;
+      if (i > 0) {
+        absorberThickness += (layers[i - 1].outer_thickness - layers[i - 1].sensitive_thickness / 2.0) / dd4hep::mm;
+      }
+      if (absorberThickness < std::numeric_limits<float>::epsilon()) {
+        continue;
+      }
+      if (layerAbsorberThickness > std::numeric_limits<float>::epsilon()) {
+        absorberCorrection = absorberThickness / layerAbsorberThickness;
+      }
+      break;
     }
-
-    break;
   }
 
-  // Set normal vector for endcap hits
   caloHitParameters.m_cellNormalVector =
       (hit.getPosition()[2] > 0) ? pandora::CartesianVector(0, 0, 1) : pandora::CartesianVector(0, 0, -1);
 }
@@ -544,53 +656,70 @@ void DDCaloHitCreator::getBarrelCaloHitProperties(
     const std::vector<float>& normalVector, float& absorberCorrection) const {
   caloHitParameters.m_hitRegion = pandora::BARREL;
 
-  const int physicalLayer =
-      std::min(static_cast<int>(caloHitParameters.m_layer.Get()), static_cast<int>(layers.size() - 1));
-  caloHitParameters.m_cellSize0 = layers[physicalLayer].cellSize0 / dd4hep::mm;
-  caloHitParameters.m_cellSize1 = layers[physicalLayer].cellSize1 / dd4hep::mm;
+  if (!layers.empty()) {
+    const int physicalLayer =
+        std::min(static_cast<int>(caloHitParameters.m_layer.Get()), static_cast<int>(layers.size() - 1));
+    caloHitParameters.m_cellSize0 = layers[physicalLayer].cellSize0 / dd4hep::mm;
+    caloHitParameters.m_cellSize1 = layers[physicalLayer].cellSize1 / dd4hep::mm;
 
-  double thickness =
-      (layers[physicalLayer].inner_thickness + layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
-  double nRadLengths = layers[physicalLayer].inner_nRadiationLengths;
-  double nIntLengths = layers[physicalLayer].inner_nInteractionLengths;
-  double layerAbsorberThickness =
-      (layers[physicalLayer].inner_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+    double thickness =
+        (layers[physicalLayer].inner_thickness + layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+    double nRadLengths = layers[physicalLayer].inner_nRadiationLengths;
+    double nIntLengths = layers[physicalLayer].inner_nInteractionLengths;
+    double layerAbsorberThickness =
+        (layers[physicalLayer].inner_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
 
-  if (physicalLayer > 0) {
-    thickness +=
-        (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
-    nRadLengths += layers[physicalLayer - 1].outer_nRadiationLengths;
-    nIntLengths += layers[physicalLayer - 1].outer_nInteractionLengths;
-    layerAbsorberThickness +=
-        (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
-  }
+    if (physicalLayer > 0) {
+      thickness +=
+          (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+      nRadLengths += layers[physicalLayer - 1].outer_nRadiationLengths;
+      nIntLengths += layers[physicalLayer - 1].outer_nInteractionLengths;
+      layerAbsorberThickness +=
+          (layers[physicalLayer - 1].outer_thickness - layers[physicalLayer].sensitive_thickness / 2.0) / dd4hep::mm;
+    }
 
-  caloHitParameters.m_cellThickness = thickness;
-  caloHitParameters.m_nCellRadiationLengths = nRadLengths;
-  caloHitParameters.m_nCellInteractionLengths = nIntLengths;
+    caloHitParameters.m_cellThickness = thickness;
+    caloHitParameters.m_nCellRadiationLengths = nRadLengths;
+    caloHitParameters.m_nCellInteractionLengths = nIntLengths;
 
-  if (caloHitParameters.m_nCellRadiationLengths.Get() < std::numeric_limits<float>::epsilon() ||
-      caloHitParameters.m_nCellInteractionLengths.Get() < std::numeric_limits<float>::epsilon()) {
-    m_algorithm.warning()
-        << "CaloHitCreator::getBarrelCaloHitProperties: Calo hit has 0 radiation or interaction length." << endmsg;
-    throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
-  }
+    if (caloHitParameters.m_nCellRadiationLengths.Get() < std::numeric_limits<float>::epsilon() ||
+        caloHitParameters.m_nCellInteractionLengths.Get() < std::numeric_limits<float>::epsilon()) {
+      m_algorithm.warning()
+          << "CaloHitCreator::getBarrelCaloHitProperties: Calo hit has 0 radiation or interaction length." << endmsg;
+      throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+    }
 
-  absorberCorrection = 1.0;
-  for (unsigned int i = 0, iMax = layers.size(); i < iMax; ++i) {
-    float absorberThickness = (layers[i].inner_thickness - layers[i].sensitive_thickness / 2.0) / dd4hep::mm;
-    if (i > 0)
-      absorberThickness += (layers[i - 1].outer_thickness - layers[i - 1].sensitive_thickness / 2.0) / dd4hep::mm;
-    if (absorberThickness < std::numeric_limits<float>::epsilon())
-      continue;
-    if (layerAbsorberThickness > std::numeric_limits<float>::epsilon())
-      absorberCorrection = absorberThickness / layerAbsorberThickness;
-    break;
+    absorberCorrection = 1.0;
+    for (unsigned int i = 0, iMax = layers.size(); i < iMax; ++i) {
+      float absorberThickness = (layers[i].inner_thickness - layers[i].sensitive_thickness / 2.0) / dd4hep::mm;
+      if (i > 0)
+        absorberThickness += (layers[i - 1].outer_thickness - layers[i - 1].sensitive_thickness / 2.0) / dd4hep::mm;
+      if (absorberThickness < std::numeric_limits<float>::epsilon())
+        continue;
+      if (layerAbsorberThickness > std::numeric_limits<float>::epsilon())
+        absorberCorrection = absorberThickness / layerAbsorberThickness;
+      break;
+    }
   }
 
   if (barrelSymmetryOrder > 2) {
-    if (hit.getCellID() != 0) {
-      auto staveDetElement = m_volumeManager.lookupDetElement(hit.getCellID());
+    const auto cellID = hit.getCellID();
+    if (cellID != 0) {
+      const uint64_t subdetTag = (&normalVector == &m_settings.m_eCalBarrelNormalVector)
+                                     ? 1ULL
+                                     : ((&normalVector == &m_settings.m_hCalBarrelNormalVector) ? 2ULL : 0ULL);
+      const bool debugOn = m_algorithm.msgLevel(MSG::DEBUG);
+      const uint64_t cacheKey = (subdetTag << 32) | static_cast<uint32_t>(cellID);
+
+      if (subdetTag != 0ULL && !debugOn) {
+        const auto it = m_barrelNormalCache.find(cacheKey);
+        if (it != m_barrelNormalCache.end()) {
+          caloHitParameters.m_cellNormalVector = it->second;
+          return;
+        }
+      }
+
+      auto staveDetElement = m_volumeManager.lookupDetElement(cellID);
       dd4hep::Position local1(0.0, 0.0, 0.0);
       dd4hep::Position local2(normalVector[0], normalVector[1], normalVector[2]);
       dd4hep::Position global1(0.0, 0.0, 0.0);
@@ -599,14 +728,20 @@ void DDCaloHitCreator::getBarrelCaloHitProperties(
       staveDetElement.nominal().localToWorld(local2, global2);
       dd4hep::Position normal(global2 - global1);
 
-      m_algorithm.debug() << "DetElement: " << staveDetElement.name() << " Parent: " << staveDetElement.parent().name()
-                          << " Grandparent: " << staveDetElement.parent().parent().name()
-                          << " CellID: " << hit.getCellID()
-                          << " PhiLoc: " << atan2(global1.y(), global1.x()) * 180 / M_PI
-                          << " PhiNor: " << atan2(normal.y(), normal.x()) * 180 / M_PI
-                          << " Normal Vector: " << normal.x() << " " << normal.y() << " " << normal.z() << endmsg;
+      if (debugOn) {
+        m_algorithm.debug() << "DetElement: " << staveDetElement.name()
+                            << " Parent: " << staveDetElement.parent().name()
+                            << " Grandparent: " << staveDetElement.parent().parent().name() << " CellID: " << cellID
+                            << " PhiLoc: " << atan2(global1.y(), global1.x()) * 180 / M_PI
+                            << " PhiNor: " << atan2(normal.y(), normal.x()) * 180 / M_PI
+                            << " Normal Vector: " << normal.x() << " " << normal.y() << " " << normal.z() << endmsg;
+      }
 
-      caloHitParameters.m_cellNormalVector = pandora::CartesianVector(normal.x(), normal.y(), normal.z());
+      pandora::CartesianVector normVec(normal.x(), normal.y(), normal.z());
+      caloHitParameters.m_cellNormalVector = normVec;
+      if (subdetTag != 0ULL && (static_cast<uint64_t>(staveDetElement.volumeID()) & ~0xFFFFFFFFULL) == 0ULL) {
+        m_barrelNormalCache.emplace(cacheKey, normVec);
+      }
     } else {
       const double phi = atan2(hit.getPosition()[1], hit.getPosition()[0]);
       m_algorithm.warning() << "Hit does not have any cellIDs set, using phi-direction for normal vector "
@@ -622,14 +757,31 @@ void DDCaloHitCreator::getBarrelCaloHitProperties(
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 int DDCaloHitCreator::getNLayersFromEdge(const edm4hep::CalorimeterHit& hit) const {
-  // Calo hit coordinate calculations
-  const float barrelMaximumRadius =
-      this->getMaximumRadius(hit, m_settings.m_hCalBarrelOuterSymmetry, m_settings.m_hCalBarrelOuterPhi0);
-  const float endCapMaximumRadius =
-      this->getMaximumRadius(hit, m_settings.m_hCalEndCapInnerSymmetryOrder, m_settings.m_hCalEndCapInnerPhiCoordinate);
-  const float caloHitAbsZ = std::fabs(hit.getPosition()[2]);
+  const auto& pos = hit.getPosition();
+  auto maxRadiusCached = [&](const std::vector<std::pair<float, float>>& csVec, unsigned int sym, float phi0) -> float {
+    if (sym <= 2) {
+      return std::sqrt((pos[0] * pos[0]) + (pos[1] * pos[1]));
+    }
+    if (!csVec.empty()) {
+      float maximumRadius = 0.f;
+      for (const auto& cs : csVec) {
+        const float radius = pos[0] * cs.first + pos[1] * cs.second;
+        if (radius > maximumRadius) {
+          maximumRadius = radius;
+        }
+      }
+      return maximumRadius;
+    }
+    return this->getMaximumRadius(hit, sym, phi0);
+  };
 
-  // Distance from radial outer
+  const float barrelMaximumRadius =
+      maxRadiusCached(m_hcalBarrelOuterCosSin, m_settings.m_hCalBarrelOuterSymmetry, m_settings.m_hCalBarrelOuterPhi0);
+  const float endCapMaximumRadius =
+      maxRadiusCached(m_hcalEndcapInnerCosSin, static_cast<unsigned int>(m_settings.m_hCalEndCapInnerSymmetryOrder),
+                      m_settings.m_hCalEndCapInnerPhiCoordinate);
+  const float caloHitAbsZ = std::fabs(pos[2]);
+
   float radialDistanceToEdge = std::numeric_limits<float>::max();
 
   if (caloHitAbsZ < m_settings.m_eCalBarrelOuterZ) {
@@ -638,7 +790,6 @@ int DDCaloHitCreator::getNLayersFromEdge(const edm4hep::CalorimeterHit& hit) con
     radialDistanceToEdge = (m_settings.m_hCalEndCapOuterR - endCapMaximumRadius) / m_hCalEndCapLayerThickness;
   }
 
-  // Distance from rear of endcap outer
   float rearDistanceToEdge = std::numeric_limits<float>::max();
 
   if (caloHitAbsZ >= m_settings.m_eCalBarrelOuterZ) {
@@ -702,6 +853,5 @@ DDCaloHitCreator::Settings::Settings()
 const CalorimeterHitVector& DDCaloHitCreator::GetCalorimeterHitVector() const { return m_calorimeterHitVector; }
 
 const edm4hep::CalorimeterHit* DDCaloHitCreator::GetCalorimeterHit(const void* address) const {
-  const auto iter = m_caloHitLookup.find(reinterpret_cast<uint64_t>(address));
-  return (iter == m_caloHitLookup.end()) ? nullptr : iter->second;
+  return static_cast<const edm4hep::CalorimeterHit*>(address);
 }

@@ -172,6 +172,7 @@ private:
   DDMCParticleCreator::Settings m_mcParticleCreatorSettings{}; ///< The mc particle creator settings
   DDTrackCreatorBase::Settings m_trackCreatorSettings{};       ///< The track creator settings
   DDPfoCreator::Settings m_pfoCreatorSettings{};               ///< The pfo creator settings
+  bool m_needsMCParticles{true};                               ///< Whether active Pandora settings consume MCParticles
 
   Gaudi::Property<std::string> m_pandoraSettingsXmlFile{this, "PandoraSettingsXmlFile", "",
                                                         "The pandora settings xml file"};
