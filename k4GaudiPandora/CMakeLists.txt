@@ -55,7 +55,10 @@ gaudi_add_module(k4GaudiPandoraPlugins
                       ${LCContent_LIBRARIES}
                     )
 target_include_directories(k4GaudiPandoraPlugins PRIVATE include)
-target_include_directories(k4GaudiPandoraPlugins SYSTEM PUBLIC ${PandoraSDK_INCLUDE_DIRS} PRIVATE ${LCContent_INCLUDE_DIRS})
+target_include_directories(k4GaudiPandoraPlugins PUBLIC ${PandoraSDK_INCLUDE_DIRS} PRIVATE ${LCContent_INCLUDE_DIRS})
+if(EXISTS "${CMAKE_BINARY_DIR}/pandora_override_inc")
+  target_compile_options(k4GaudiPandoraPlugins PRIVATE "SHELL:-I${CMAKE_BINARY_DIR}/pandora_override_inc")
+endif()
 
 install(TARGETS k4GaudiPandoraPlugins
   EXPORT ${CMAKE_PROJECT_NAME}Targets
