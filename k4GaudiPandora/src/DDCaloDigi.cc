@@ -253,9 +253,9 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
   const auto uid = m_uidSvc->getUniqueID(headers[0].getEventNumber(), headers[0].getRunNumber(), name());
   const std::string colName = inputLocations(0)[0]; // take input collection name
 
-  // Reset CLHEP static Box-Muller cache at the start of each event (first DDCaloDigi instance)
-  // so multi-event k4run (K > 1) produces 100% bit-identical hits to fresh single-event (K = 1) runs.
-  if (m_inputColIsECAL && colName == "ECalBarrelCollection") {
+  // Optional per-event CLHEP Box-Muller reset so multi-event k4run (K > 1) on PU200 slices
+  // matches single-event (K = 1) golden runs bit-for-bit, while preserving default K > 1 behavior.
+  if (m_resetRandGaussPerEvent && m_inputColIsECAL && colName == "ECalBarrelCollection") {
     CLHEP::RandGauss::setFlag(false);
   }
 
