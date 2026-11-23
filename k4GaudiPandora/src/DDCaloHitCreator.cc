@@ -224,70 +224,64 @@ pandora::StatusCode DDCaloHitCreator::createECalCaloHits(
 
     for (const auto& hit : hits) {
       try {
-        float absorberCorrection = 1.0f;
+        const auto cellID = hit.getCellID();
+        const unsigned int layerVal = static_cast<unsigned int>(m_layerField->value(cellID));
+        const float hitEnergy = hit.getEnergy();
+        const auto& hitPos = hit.getPosition();
+
+        const bool isBarrel =
+            (!m_settings.m_useSystemId && std::fabs(hitPos[2]) < m_settings.m_eCalBarrelOuterZ) ||
+            (m_settings.m_useSystemId && m_systemField->value(cellID) == m_settings.m_ecalBarrelSystemId);
+
+        const int physicalLayer = isBarrel
+            ? std::min(static_cast<int>(layerVal), static_cast<int>(m_ecalBarrelLayerCache.size() - 1))
+            : std::min(static_cast<int>(layerVal), static_cast<int>(m_ecalEndcapLayerCache.size() - 1));
+        const PrecomputedLayer& pl = isBarrel ? m_ecalBarrelLayerCache[physicalLayer] : m_ecalEndcapLayerCache[physicalLayer];
+        if (!pl.valid) {
+          if (isBarrel) {
+            m_algorithm.warning()
+                << "CaloHitCreator::getBarrelCaloHitProperties: Calo hit has 0 radiation or interaction length."
+                << endmsg;
+          } else {
+            m_algorithm.warning() << "CaloHitCreator::GetEndCapCaloHitProperties: Calo hit has 0 radiation length or "
+                                     "interaction length. Not creating a Pandora calo hit."
+                                  << endmsg;
+          }
+          throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+        }
+
+        float absorberCorrection = pl.absorberCorrection;
+        const float mipEquivalentEnergy = hitEnergy * baseECalToMip * absorberCorrection;
+        if (mipEquivalentEnergy < baseECalMipThreshold)
+          continue;
 
         PandoraApi::CaloHit::Parameters caloHitParameters;
         caloHitParameters.m_hitType = pandora::ECAL;
         caloHitParameters.m_isDigital = false;
-        const auto cellID = hit.getCellID();
-        const unsigned int layerVal = static_cast<unsigned int>(m_layerField->value(cellID));
         caloHitParameters.m_layer = layerVal;
         caloHitParameters.m_isInOuterSamplingLayer = false;
         this->getCommonCaloHitProperties(hit, caloHitParameters);
 
-        const bool isBarrel =
-            (!m_settings.m_useSystemId && std::fabs(hit.getPosition()[2]) < m_settings.m_eCalBarrelOuterZ) ||
-            (m_settings.m_useSystemId && m_systemField->value(cellID) == m_settings.m_ecalBarrelSystemId);
+        caloHitParameters.m_cellSize0 = pl.cellSize0;
+        caloHitParameters.m_cellSize1 = pl.cellSize1;
+        caloHitParameters.m_cellThickness = pl.cellThickness;
+        caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
+        caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
 
         if (isBarrel) {
-          const int physicalLayer =
-              std::min(static_cast<int>(layerVal), static_cast<int>(m_ecalBarrelLayerCache.size() - 1));
-          const PrecomputedLayer& pl = m_ecalBarrelLayerCache[physicalLayer];
-          if (!pl.valid) {
-            m_algorithm.warning()
-                << "CaloHitCreator::getBarrelCaloHitProperties: Calo hit has 0 radiation or interaction length."
-                << endmsg;
-            throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
-          }
           caloHitParameters.m_hitRegion = pandora::BARREL;
-          caloHitParameters.m_cellSize0 = pl.cellSize0;
-          caloHitParameters.m_cellSize1 = pl.cellSize1;
-          caloHitParameters.m_cellThickness = pl.cellThickness;
-          caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
-          caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
-          absorberCorrection = pl.absorberCorrection;
-
           this->getBarrelCaloHitProperties(hit, dummyLayers, m_settings.m_eCalBarrelInnerSymmetry, caloHitParameters,
                                            m_settings.m_eCalBarrelNormalVector, absorberCorrection);
-          caloHitParameters.m_hadronicEnergy = baseECalToHadGeVBarrel * hit.getEnergy();
+          caloHitParameters.m_hadronicEnergy = baseECalToHadGeVBarrel * hitEnergy;
         } else {
-          const int physicalLayer =
-              std::min(static_cast<int>(layerVal), static_cast<int>(m_ecalEndcapLayerCache.size() - 1));
-          const PrecomputedLayer& pl = m_ecalEndcapLayerCache[physicalLayer];
-          if (!pl.valid) {
-            m_algorithm.warning() << "CaloHitCreator::GetEndCapCaloHitProperties: Calo hit has 0 radiation length or "
-                                     "interaction length. Not creating a Pandora calo hit."
-                                  << endmsg;
-            throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
-          }
           caloHitParameters.m_hitRegion = pandora::ENDCAP;
-          caloHitParameters.m_cellSize0 = pl.cellSize0;
-          caloHitParameters.m_cellSize1 = pl.cellSize1;
-          caloHitParameters.m_cellThickness = pl.cellThickness;
-          caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
-          caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
-          absorberCorrection = pl.absorberCorrection;
           caloHitParameters.m_cellNormalVector =
-              (hit.getPosition()[2] > 0) ? pandora::CartesianVector(0, 0, 1) : pandora::CartesianVector(0, 0, -1);
-          caloHitParameters.m_hadronicEnergy = baseECalToHadGeVEndCap * hit.getEnergy();
+              (hitPos[2] > 0) ? pandora::CartesianVector(0, 0, 1) : pandora::CartesianVector(0, 0, -1);
+          caloHitParameters.m_hadronicEnergy = baseECalToHadGeVEndCap * hitEnergy;
         }
 
-        caloHitParameters.m_mipEquivalentEnergy = hit.getEnergy() * baseECalToMip * absorberCorrection;
-
-        if (caloHitParameters.m_mipEquivalentEnergy.Get() < baseECalMipThreshold)
-          continue;
-
-        caloHitParameters.m_electromagneticEnergy = baseECalToEMGeV * hit.getEnergy();
+        caloHitParameters.m_mipEquivalentEnergy = mipEquivalentEnergy;
+        caloHitParameters.m_electromagneticEnergy = baseECalToEMGeV * hitEnergy;
 
         if (m_settings.m_stripSplittingOn) {
           const float splitCellSize =
@@ -324,65 +318,60 @@ DDCaloHitCreator::createHCalCaloHits(const std::vector<edm4hep::CalorimeterHit>&
 
   for (const auto& hit : hCalCaloHits) {
     try {
+      const unsigned int layerVal = static_cast<unsigned int>(m_layerField->value(hit.getCellID()));
+      const float hitEnergy = hit.getEnergy();
+      const auto& hitPos = hit.getPosition();
+      const bool isBarrel = (std::fabs(hitPos[2]) < m_settings.m_hCalBarrelOuterZ);
+
+      const int physicalLayer = isBarrel
+          ? std::min(static_cast<int>(layerVal), static_cast<int>(m_hcalBarrelLayerCache.size() - 1))
+          : std::min(static_cast<int>(layerVal), static_cast<int>(m_hcalEndcapLayerCache.size() - 1));
+      const PrecomputedLayer& pl = isBarrel ? m_hcalBarrelLayerCache[physicalLayer] : m_hcalEndcapLayerCache[physicalLayer];
+      if (!pl.valid) {
+        if (isBarrel) {
+          m_algorithm.warning()
+              << "CaloHitCreator::getBarrelCaloHitProperties: Calo hit has 0 radiation or interaction length."
+              << endmsg;
+        } else {
+          m_algorithm.warning() << "CaloHitCreator::GetEndCapCaloHitProperties: Calo hit has 0 radiation length or "
+                                   "interaction length. Not creating a Pandora calo hit."
+                                << endmsg;
+        }
+        throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+      }
+
+      float absorberCorrection = pl.absorberCorrection;
+      const float mipEquivalentEnergy = hitEnergy * m_settings.m_hCalToMip * absorberCorrection;
+      if (mipEquivalentEnergy < m_settings.m_hCalMipThreshold)
+        continue;
+
       PandoraApi::CaloHit::Parameters caloHitParameters;
       caloHitParameters.m_hitType = pandora::HCAL;
       caloHitParameters.m_isDigital = false;
-      const unsigned int layerVal = static_cast<unsigned int>(m_layerField->value(hit.getCellID()));
       caloHitParameters.m_layer = layerVal;
       caloHitParameters.m_isInOuterSamplingLayer = (this->getNLayersFromEdge(hit) <= m_settings.m_nOuterSamplingLayers);
       this->getCommonCaloHitProperties(hit, caloHitParameters);
 
-      float absorberCorrection = 1.0f;
+      caloHitParameters.m_cellSize0 = pl.cellSize0;
+      caloHitParameters.m_cellSize1 = pl.cellSize1;
+      caloHitParameters.m_cellThickness = pl.cellThickness;
+      caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
+      caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
 
-      if (std::fabs(hit.getPosition()[2]) < m_settings.m_hCalBarrelOuterZ) {
-        const int physicalLayer =
-            std::min(static_cast<int>(layerVal), static_cast<int>(m_hcalBarrelLayerCache.size() - 1));
-        const PrecomputedLayer& pl = m_hcalBarrelLayerCache[physicalLayer];
-        if (!pl.valid) {
-          m_algorithm.warning()
-              << "CaloHitCreator::getBarrelCaloHitProperties: Calo hit has 0 radiation or interaction length."
-              << endmsg;
-          throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
-        }
+      if (isBarrel) {
         caloHitParameters.m_hitRegion = pandora::BARREL;
-        caloHitParameters.m_cellSize0 = pl.cellSize0;
-        caloHitParameters.m_cellSize1 = pl.cellSize1;
-        caloHitParameters.m_cellThickness = pl.cellThickness;
-        caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
-        caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
-        absorberCorrection = pl.absorberCorrection;
-
         this->getBarrelCaloHitProperties(hit, dummyLayers, m_settings.m_hCalBarrelInnerSymmetry, caloHitParameters,
                                          m_settings.m_hCalBarrelNormalVector, absorberCorrection);
       } else {
-        const int physicalLayer =
-            std::min(static_cast<int>(layerVal), static_cast<int>(m_hcalEndcapLayerCache.size() - 1));
-        const PrecomputedLayer& pl = m_hcalEndcapLayerCache[physicalLayer];
-        if (!pl.valid) {
-          m_algorithm.warning() << "CaloHitCreator::GetEndCapCaloHitProperties: Calo hit has 0 radiation length or "
-                                   "interaction length. Not creating a Pandora calo hit."
-                                << endmsg;
-          throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
-        }
         caloHitParameters.m_hitRegion = pandora::ENDCAP;
-        caloHitParameters.m_cellSize0 = pl.cellSize0;
-        caloHitParameters.m_cellSize1 = pl.cellSize1;
-        caloHitParameters.m_cellThickness = pl.cellThickness;
-        caloHitParameters.m_nCellRadiationLengths = pl.nRadLengths;
-        caloHitParameters.m_nCellInteractionLengths = pl.nIntLengths;
-        absorberCorrection = pl.absorberCorrection;
         caloHitParameters.m_cellNormalVector =
-            (hit.getPosition()[2] > 0) ? pandora::CartesianVector(0, 0, 1) : pandora::CartesianVector(0, 0, -1);
+            (hitPos[2] > 0) ? pandora::CartesianVector(0, 0, 1) : pandora::CartesianVector(0, 0, -1);
       }
 
-      caloHitParameters.m_mipEquivalentEnergy = hit.getEnergy() * m_settings.m_hCalToMip * absorberCorrection;
-
-      if (caloHitParameters.m_mipEquivalentEnergy.Get() < m_settings.m_hCalMipThreshold)
-        continue;
-
+      caloHitParameters.m_mipEquivalentEnergy = mipEquivalentEnergy;
       caloHitParameters.m_hadronicEnergy =
-          std::min(m_settings.m_hCalToHadGeV * hit.getEnergy(), m_settings.m_maxHCalHitHadronicEnergy);
-      caloHitParameters.m_electromagneticEnergy = m_settings.m_hCalToEMGeV * hit.getEnergy();
+          std::min(m_settings.m_hCalToHadGeV * hitEnergy, m_settings.m_maxHCalHitHadronicEnergy);
+      caloHitParameters.m_electromagneticEnergy = m_settings.m_hCalToEMGeV * hitEnergy;
 
       PANDORA_THROW_RESULT_IF(pandora::STATUS_CODE_SUCCESS, !=,
                               PandoraApi::CaloHit::Create(m_pandora, caloHitParameters))

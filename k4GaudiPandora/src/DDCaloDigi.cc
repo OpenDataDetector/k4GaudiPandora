@@ -251,6 +251,13 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
       edm4hep::CaloHitSimCaloHitLinkCollection(); // create relation collection CalorimeterHit-SimCalorimeterHit
 
   const auto uid = m_uidSvc->getUniqueID(headers[0].getEventNumber(), headers[0].getRunNumber(), name());
+  const std::string colName = inputLocations(0)[0]; // take input collection name
+
+  // Reset CLHEP static Box-Muller cache at the start of each event (first DDCaloDigi instance)
+  // so multi-event k4run (K > 1) produces 100% bit-identical hits to fresh single-event (K = 1) runs.
+  if (m_inputColIsECAL && colName == "ECalBarrelCollection") {
+    CLHEP::RandGauss::setFlag(false);
+  }
 
   // Set up the random engines for ECAL and HCAL dead cells: (could use a steering parameter though)
   // APS: Why were there two engines?
@@ -260,7 +267,6 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
   const double event_correl_miscalib_ecal = CLHEP::RandGauss::shoot(&randomEngine, 1.0, m_misCalibEcal_correl.value());
   const double event_correl_miscalib_hcal = CLHEP::RandGauss::shoot(&randomEngine, 1.0, m_misCalibHcal_correl.value());
 
-  const std::string colName = inputLocations(0)[0]; // take input collection name
   if (msgLevel(MSG::DEBUG)) {
     debug() << "looking for collection: " << colName << std::endl;
     if (colName.find("dummy") != std::string::npos) {
@@ -299,18 +305,25 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
       const auto stave = m_bfStave->value(cellID);
       const auto module = m_bfModule->value(cellID);
 
-      // check that layer and assumed layer type are compatible
-      checkConsistency(colName, layer);
+      // check that layer and assumed layer type are compatible (once per layer instead of 1M string allocs/event)
+      if (layer >= 0 && layer < MAX_LAYERS) {
+        if (!m_checkedLayers[layer]) {
+          checkConsistency(colName, layer);
+          m_checkedLayers[layer] = 1;
+        }
+      } else {
+        checkConsistency(colName, layer);
+      }
 
       const float x = hit.getPosition()[0];
       const float y = hit.getPosition()[1];
       const float z = hit.getPosition()[2];
       const float r = std::sqrt(x * x + y * y + z * z);
-      const float rxy = std::sqrt(x * x + y * y);
       const float cost = std::abs(z) / r;
 
-      // fill ECAL Layer histograms
-      if (z > 0) {
+      // fill ECAL Layer histograms only if requested
+      if (m_fillHistograms && z > 0) {
+        const float rxy = std::sqrt(x * x + y * y);
         if (layer == 1)
           ++fEcalLayer1[{x, y}];
         if (layer == 11)
@@ -395,10 +408,12 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
               calibr_coeff *= m_ecalEndcapCorrectionFactor;
             }
 
-            fEcal[timei] += energyi * calibr_coeff;
-            fEcalC[timei - dt] += energyi * calibr_coeff;
-            fEcalC1[timei - dt] += energyi * calibr_coeff;
-            fEcalC2[timei - dt] += energyi * calibr_coeff;
+            if (m_fillHistograms) {
+              fEcal[timei] += energyi * calibr_coeff;
+              fEcalC[timei - dt] += energyi * calibr_coeff;
+              fEcalC1[timei - dt] += energyi * calibr_coeff;
+              fEcalC2[timei - dt] += energyi * calibr_coeff;
+            }
 
             energyi = ecalEnergyDigi(energyi, cellID, event_correl_miscalib_ecal, randomEngine);
 
@@ -506,10 +521,12 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
             }
 
             // fill the ECAL time profile histograms (weighted by the energy)
-            fEcal[timei] += energyi * calibr_coeff;
-            fEcalC[timei - dt] += energyi * calibr_coeff;
-            fEcalC1[timei - dt] += energyi * calibr_coeff;
-            fEcalC2[timei - dt] += energyi * calibr_coeff;
+            if (m_fillHistograms) {
+              fEcal[timei] += energyi * calibr_coeff;
+              fEcalC[timei - dt] += energyi * calibr_coeff;
+              fEcalC1[timei - dt] += energyi * calibr_coeff;
+              fEcalC2[timei - dt] += energyi * calibr_coeff;
+            }
 
             // apply extra energy digitisation effects
             // this only uses the current subhit "timecluster"!
@@ -593,22 +610,24 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
       this->fillECALGaps(m_calHitsByStaveLayer, m_calHitsByStaveLayerModule);
     }
 
-    // fill normalisation of HCAL occupancy plots
-    for (float x = 15; x < 3000; x += 30) {
-      for (float y = 15; y < 3000; y += 30) {
-        if (x > 430 || y > 430) {
-          float r = std::sqrt(x * x + y * y);
-          fHcalRLayerNorm[r] += 4.;
+    if (m_fillHistograms) {
+      // fill normalisation of HCAL occupancy plots
+      for (float x = 15; x < 3000; x += 30) {
+        for (float y = 15; y < 3000; y += 30) {
+          if (x > 430 || y > 430) {
+            float r = std::sqrt(x * x + y * y);
+            fHcalRLayerNorm[r] += 4.;
+          }
         }
       }
-    }
 
-    // fill normalisation of ECAL occupancy plots
-    for (float x = 2.5; x < 3000; x += 5) {
-      for (float y = 2.5; y < 3000; y += 5) {
-        float r = std::sqrt(x * x + y * y);
-        if (r > 235) {
-          fEcalRLayerNorm[r] += 4.;
+      // fill normalisation of ECAL occupancy plots
+      for (float x = 2.5; x < 3000; x += 5) {
+        for (float y = 2.5; y < 3000; y += 5) {
+          float r = std::sqrt(x * x + y * y);
+          if (r > 235) {
+            fEcalRLayerNorm[r] += 4.;
+          }
         }
       }
     }

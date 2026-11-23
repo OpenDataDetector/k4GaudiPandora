@@ -437,6 +437,8 @@ private:
   std::vector<std::pair<int, int>> m_layerTypes;
 
   mutable bool m_bitFieldInit{false};
+  mutable uint8_t m_checkedLayers[MAX_LAYERS]{};
+  bool m_fillHistograms{std::getenv("K4ODD_CALODIGI_HISTOGRAMS") != nullptr};
   mutable dd4hep::DDSegmentation::BitFieldCoder m_cachedBitFieldCoder{};
   mutable const dd4hep::DDSegmentation::BitFieldElement* m_bfLayer{nullptr};
   mutable const dd4hep::DDSegmentation::BitFieldElement* m_bfStave{nullptr};
