@@ -124,6 +124,8 @@ for calodigicol, ecalorhcal, inputcol, outputcol, relcol in zip(
     calodigicol.UseEcalTiming = 1
     calodigicol.ECALCorrectTimesForPropagation = 1
     calodigicol.ECALTimeWindowMin = -1.0
+    # Old rule, for the comparison with the Marlin digitiser (test compare_DDCaloDigi). Remove for new productions.
+    calodigicol.SimpleTimingCutAllContributions = False
     calodigicol.ECALSimpleTimingCut = True
     calodigicol.ECALDeltaTimeHitResolution = 10.0
     calodigicol.ECALTimeResolution = 10.0

@@ -233,6 +233,14 @@ private:
 
   Gaudi::Property<bool> m_smearHitsTime{this, "enableHitsTimeSmearing", false, "Enable gaussian smearing of hits time"};
 
+  Gaudi::Property<bool> m_timeWindowAllContributions{
+      this,
+      "SimpleTimingCutAllContributions",
+      {true},
+      "Used with ECAL/HCALSimpleTimingCut. If true: the time window applies to every contribution, and a cell with "
+      "none inside gives no hit. If false: the first stored contribution skips the window, as before this property "
+      "existed (only to reproduce earlier productions)"};
+
   // timing parameters for ECAL
   Gaudi::Property<int> m_useEcalTiming{this, "UseEcalTiming", {0}, "Use ECAL hit times"};
   Gaudi::Property<int> m_ecalCorrectTimesForPropagation{

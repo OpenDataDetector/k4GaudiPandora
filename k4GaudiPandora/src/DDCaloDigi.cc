@@ -41,8 +41,39 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
+
+namespace {
+struct TimedEnergy {
+  float time;
+  float energy;
+};
+
+// Energy sum and earliest time of the contributions with windowMin < time - timeOffset < windowMax,
+// or nothing if they hold no energy: the realistic digitisation divides by the energy. The sum is in
+// double, which makes a dependence on the storage order negligible (in rare cases the last bit of the float).
+template <typename Contributions>
+std::optional<TimedEnergy> sumInTimeWindow(const Contributions& contributions, float timeOffset, float windowMin,
+                                           float windowMax) {
+  double energy = 0;
+  float earliest = std::numeric_limits<float>::max();
+  for (const auto& contribution : contributions) {
+    const float time = contribution.getTime();
+    if (time - timeOffset > windowMin && time - timeOffset < windowMax) {
+      energy += contribution.getEnergy();
+      earliest = std::min(earliest, time);
+    }
+  }
+  const float sum = static_cast<float>(energy);
+  if (!(sum > 0)) {
+    return std::nullopt;
+  }
+  return TimedEnergy{earliest, sum};
+}
+} // namespace
 
 dd4hep::rec::LayeredCalorimeterData* DDCaloDigi::getExtension(unsigned int includeFlag,
                                                               unsigned int excludeFlag) const {
@@ -378,17 +409,26 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
             float energyi = ecalSingleHit[0].getEnergy();
             float energySum = 0;
             const float deltat_ij = m_ecalCorrectTimesForPropagation ? dt : 0;
-            for (unsigned int j_t = 1; j_t < n; j_t++) {
-              float timej = ecalSingleHit[j_t].getTime();
-              float energyj = ecalSingleHit[j_t].getEnergy();
-              if (timej - deltat_ij > m_ecalTimeWindowMin && timej - deltat_ij < ecalTimeWindowMax) {
-                energySum += energyj;
-                if (timej < timei) {
-                  timei = timej;
+            if (m_timeWindowAllContributions) {
+              const auto inWindow = sumInTimeWindow(ecalSingleHit, deltat_ij, m_ecalTimeWindowMin, ecalTimeWindowMax);
+              if (!inWindow) {
+                continue; // no hit: do not digitise zero energy
+              }
+              timei = inWindow->time;
+              energyi = inWindow->energy;
+            } else {
+              for (unsigned int j_t = 1; j_t < n; j_t++) {
+                float timej = ecalSingleHit[j_t].getTime();
+                float energyj = ecalSingleHit[j_t].getEnergy();
+                if (timej - deltat_ij > m_ecalTimeWindowMin && timej - deltat_ij < ecalTimeWindowMax) {
+                  energySum += energyj;
+                  if (timej < timei) {
+                    timei = timej;
+                  }
                 }
               }
+              energyi += energySum;
             }
-            energyi += energySum;
 
             if (m_digitalEcal) {
               calibr_coeff = ecalCalibCoeff(layer);
@@ -683,17 +723,26 @@ retType DDCaloDigi::operator()(const edm4hep::SimCalorimeterHitCollection& simCa
               float energySum = 0;
               const float deltat_ij = m_hcalCorrectTimesForPropagation ? dt : 0;
               const float tMin = m_hcalTimeWindowMin.value();
-              for (unsigned int j_t = 1; j_t < nHcalSub; j_t++) {
-                float timej = hcalSingleHit[j_t].getTime();
-                float energyj = hcalSingleHit[j_t].getEnergy();
-                if (timej - deltat_ij > tMin && timej - deltat_ij < hcalTimeWindowMax) {
-                  energySum += energyj;
-                  if (timej < timei) {
-                    timei = timej;
+              if (m_timeWindowAllContributions) {
+                const auto inWindow = sumInTimeWindow(hcalSingleHit, deltat_ij, tMin, hcalTimeWindowMax);
+                if (!inWindow) {
+                  continue; // no hit: do not digitise zero energy
+                }
+                timei = inWindow->time;
+                energyi = inWindow->energy;
+              } else {
+                for (unsigned int j_t = 1; j_t < nHcalSub; j_t++) {
+                  float timej = hcalSingleHit[j_t].getTime();
+                  float energyj = hcalSingleHit[j_t].getEnergy();
+                  if (timej - deltat_ij > tMin && timej - deltat_ij < hcalTimeWindowMax) {
+                    energySum += energyj;
+                    if (timej < timei) {
+                      timei = timej;
+                    }
                   }
                 }
+                energyi += energySum;
               }
-              energyi += energySum;
 
               energyi = hcalEnergyDigi(energyi, cellID, event_correl_miscalib_hcal, randomEngine);
 
