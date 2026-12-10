@@ -54,7 +54,7 @@ struct TimedEnergy {
 
 // Energy sum and earliest time of the contributions with windowMin < time - timeOffset < windowMax,
 // or nothing if they hold no energy: the realistic digitisation divides by the energy. The sum is in
-// double, so that it does not depend on the storage order beyond the rounding of the final conversion to float.
+// double, which makes a dependence on the storage order negligible (in rare cases the last bit of the float).
 template <typename Contributions>
 std::optional<TimedEnergy> sumInTimeWindow(const Contributions& contributions, float timeOffset, float windowMin,
                                            float windowMax) {
