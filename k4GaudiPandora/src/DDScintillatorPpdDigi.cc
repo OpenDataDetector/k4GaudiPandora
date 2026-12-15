@@ -94,16 +94,20 @@ float DDScintillatorPpdDigi::getDigitisedEnergy(float energy, CLHEP::MTwistEngin
 
       // apply binomial smearing
       float p = Npe / m_Npix; // fraction of hit pixels on SiPM
-      // At full occupancy every pixel fires. For Npe/Npix above about 16.6, 1 - exp(-Npe/Npix) rounds to 1.0 in float,
-      // and CLHEP::RandBinomial returns -1 for p >= 1, which would drop the hit below any threshold.
-      if (p >= 1.f) {
+      // CLHEP::RandBinomial returns -1 for p <= 0 and for p >= 1, and does not return for p = NaN.
+      // p reaches 1 at full occupancy: for Npix = 400 the saturation curve rounds to Npix at Npe/Npix of about 17.1
+      // (683 MIP at 10 PE per MIP), and every pixel fires. p is 0 for no deposit, and for deposits so small that
+      // exp(-Npe/Npix) rounds to 1 in float; then no pixel fires.
+      if (!(p > 0.f)) {
+        Npe = 0.f;
+      } else if (p >= 1.f) {
         Npe = m_Npix;
       } else {
         Npe = CLHEP::RandBinomial::shoot(&randomEngine, m_Npix, p); // # photoelectrons now quantised to integer pixels
       }
     }
 
-    if (m_pixSpread > 0) {
+    if (m_pixSpread > 0 && Npe > 0.f) {
       // variations in pixel capacitance
       Npe *= CLHEP::RandGauss::shoot(&randomEngine, 1., m_pixSpread / sqrt(Npe));
     }
