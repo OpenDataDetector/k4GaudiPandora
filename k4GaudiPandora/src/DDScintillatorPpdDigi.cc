@@ -93,8 +93,14 @@ float DDScintillatorPpdDigi::getDigitisedEnergy(float energy, CLHEP::MTwistEngin
       Npe = m_Npix * (1.0 - std::exp(-Npe / m_Npix));
 
       // apply binomial smearing
-      float p = Npe / m_Npix;                                     // fraction of hit pixels on SiPM
-      Npe = CLHEP::RandBinomial::shoot(&randomEngine, m_Npix, p); // # photoelectrons now quantised to integer pixels
+      float p = Npe / m_Npix; // fraction of hit pixels on SiPM
+      // At full occupancy every pixel fires. For Npe/Npix above about 16.6, 1 - exp(-Npe/Npix) rounds to 1.0 in float,
+      // and CLHEP::RandBinomial returns -1 for p >= 1, which would drop the hit below any threshold.
+      if (p >= 1.f) {
+        Npe = m_Npix;
+      } else {
+        Npe = CLHEP::RandBinomial::shoot(&randomEngine, m_Npix, p); // # photoelectrons now quantised to integer pixels
+      }
     }
 
     if (m_pixSpread > 0) {
