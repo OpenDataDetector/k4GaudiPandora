@@ -18,6 +18,13 @@ limitations under the License.
 ]]
 
 
+# Unit test of the SiPM digitisation at full pixel occupancy; needs only CLHEP and the Gaudi message stream.
+add_executable(test_DDScintillatorPpdDigi src/test_DDScintillatorPpdDigi.cpp
+  ${PROJECT_SOURCE_DIR}/k4GaudiPandora/src/DDScintillatorPpdDigi.cc)
+target_include_directories(test_DDScintillatorPpdDigi PRIVATE ${PROJECT_SOURCE_DIR}/k4GaudiPandora/include)
+target_link_libraries(test_DDScintillatorPpdDigi PRIVATE CLHEP::CLHEP Gaudi::GaudiKernel)
+add_test(NAME test_DDScintillatorPpdDigi COMMAND test_DDScintillatorPpdDigi)
+
 find_package(k4geo REQUIRED)
 
 function(set_test_env testname)
